@@ -451,10 +451,16 @@ namespace remix::usd {
       }
       pull_ready_.insert(pull_ready_.end(), pull.materials.begin(), pull.materials.end());
     }
+    // Made on the render thread, under the API's lock (the host's draws wait):
+    // up to 32 MiB and 3 ms a frame, at least one material. A large mod's
+    // full levels (4K maps) took tens of milliseconds a frame for seconds.
     const uint64_t uploadBudget = 32ull << 20;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3);
     uint64_t uploaded = 0;
     size_t given = 0;
-    for (; given < pull_ready_.size() && uploaded < uploadBudget; ++given) {
+    for (; given < pull_ready_.size() && uploaded < uploadBudget &&
+           (given == 0 || std::chrono::steady_clock::now() < deadline);
+         ++given) {
       auto &stream = streamed_[pull_ready_[given]];
       for (const auto &path : stream.paths)
         if (auto texture = pulled_[path].lock(); texture && texture->pixels.compressed)
@@ -504,7 +510,10 @@ namespace remix::usd {
                 [&](size_t a, size_t b) { return streamed_[a].lastUse < streamed_[b].lastUse; });
       if (candidates.size() > 16)
         candidates.resize(16);
+      const auto released = std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
       for (const size_t i : candidates) {
+        if (i != candidates.front() && std::chrono::steady_clock::now() >= released)
+          break;
         auto &stream = streamed_[i];
         try {
           createStreamed(stream, false);
