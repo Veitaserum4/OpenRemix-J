@@ -42,6 +42,18 @@ namespace remix {
     bool chromaticAberration = false;
     float chromaticAberrationAmount = .002f;
     uint32_t fsrQuality = 3;
+    // Lighting below the geometry's resolution: the G-buffer is rasterized at
+    // the render resolution as well, the frame is traced and denoised at
+    // 1/lightingScale of it on each axis, and each render pixel takes the lit
+    // pixels of its own surface around it with its own albedo
+    // (upscale/shaders/lighting_upsample.comp) before the upscaler. 1: off.
+    // Needs raster primary visibility and an upscaler other than Ray
+    // Reconstruction (native AA included).
+    uint32_t lightingScale = 1;
+    // Frames the upsampled light is averaged over at the geometry's resolution
+    // (0 or 1: none). Steadies what the few lit pixels flicker by, far away most.
+    uint32_t lightingScaleFrames = 8;
+    uint32_t lightingScaleDebug = 0; // 1: pixels without a lit pixel of their surface, 2: no albedo exchange, 3: the lighting jitters on its own, 4: motion against the tracer's, 5: the lighting's G-buffer rasterized, not taken from the geometry's
     float fsrSharpness = 0.f;
     // XeSS's seven presets (upscale::xessRenderSize); 5: performance.
     uint32_t xessQuality = 5;
@@ -218,6 +230,17 @@ namespace remix {
     // and the composition of the other tiles is a stage without the sheets'
     // code. The same image; off, every pass launches over the screen.
     bool sheetTiles = true;
+    // Sheet resolve: with the translucency denoiser and raster primary
+    // visibility, the front guides pass walks each pixel's sheets once and
+    // leaves the surface behind them (80 bytes a lighting pixel), so the
+    // split primary's and the wavefront start's lean launches light it. Off:
+    // those pixels are the traced launches', as before.
+    bool sheetResolve = true;
+    // Sheet path queue: with the wavefront indirect pass, a front sheet's
+    // path (a PBR sheet's reflection: water) runs through its kernels, in a
+    // turn of their own before the sheet lighting pass, which then samples
+    // only the sheet's own light. Off: that pass traces the path itself.
+    bool sheetPathQueue = true;
     // Volumetrics (volume.cpp, volume.glsl): a participating medium lit by
     // every light. Its density is the game's fog (remixapi_SetFogState), or
     // with volumetricOverride the one given here: volumetricDistance is how

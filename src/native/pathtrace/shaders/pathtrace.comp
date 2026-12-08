@@ -1,5 +1,8 @@
 #version 460
+// SOFTWARE_RAY_QUERY: a device without ray queries (software_ray_query.glsl).
+#ifndef SOFTWARE_RAY_QUERY
 #extension GL_EXT_ray_query : require
+#endif
 #extension GL_EXT_buffer_reference2 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_nonuniform_qualifier : require
@@ -44,8 +47,23 @@ layout(local_size_x=8, local_size_y=8) in;
 #if defined(SHARC_QUERY) || defined(SHARC_UPDATE_PASS)
 #include "sharc.glsl"
 #endif
+#ifdef SOFTWARE_RAY_QUERY
+#include "software_ray_query.glsl"
+// The top levels' first word: root, first instance word and their address.
+layout(set=0,binding=0,std430) readonly buffer SoftwareStaticScene { uvec4 softwareStaticScene; };
+layout(set=0,binding=1,std430) readonly buffer SoftwareDynamicScene { uvec4 softwareDynamicScene; };
+#define staticScene packUint2x32(softwareStaticScene.zw)
+#define dynamicScene packUint2x32(softwareDynamicScene.zw)
+// Both scenes through one query call site: the traversal is inlined at every
+// site, and the driver's compile time grows faster than the code does (the
+// stages compile for minutes). The trip count is the structure mask's
+// (frame.target.z), so the loop is not unrolled into two sites again.
+#define SOFTWARE_SCENES for(uint softwareScenes=frame.target.z&3u;softwareScenes!=0u;softwareScenes&=softwareScenes-1u)
+#define softwareScene ((softwareScenes&1u)!=0u?staticScene:dynamicScene)
+#else
 layout(set=0,binding=0) uniform accelerationStructureEXT staticScene;
 layout(set=0,binding=1) uniform accelerationStructureEXT dynamicScene;
+#endif
 layout(set=0,binding=4,rgba32f) uniform image2D worldColor;
 // Between lighting dispatches: background RGB bits and the opaque sample RNG.
 // After composition: zero transmission for the retained raster multiply pass.
@@ -102,6 +120,12 @@ layout(constant_id=15) const bool subsurfaceCapable=true;
 // the single-sheet composition pass composes deeper sheets from the front
 // sheet's light per unit albedo meanwhile.
 #define multiSheetFallback ((features.bits&32u)!=0u)
+// The sheet paths' turn of the wavefront kernels (rtx.native.pathtrace.
+// sheetPathQueue): after the opaque pass, the start kernel starts each front
+// sheet's path (sheetPathEligible), the kernels take it as an opaque
+// surface's, and the finish kernel leaves it for the sheet lighting pass
+// (packSheetPath), which is pushed the bit too and then traces none itself.
+#define sheetRound ((features.bits&16384u)!=0u)
 // rtx.native.pathtrace.shadowEarlyOut: boolean visibility layers stop at the
 // first blocker (visibility.glsl). A setting, so it stays a variant: both
 // implementations in one binary push the stage to 255 registers.
@@ -584,8 +608,12 @@ void surfaceHit(Intersection x,vec3 direction,inout Hit hit,bool motion) {
 }
 Intersection nearest(vec3 origin,vec3 direction,float maximum,float minimum) {
   Intersection x;x.t=maximum;x.surface=~0u;x.primitive=0u;x.bary=vec2(0);x.model=mat4x3(1);x.wound=0;
+#ifdef SOFTWARE_RAY_QUERY
+  SOFTWARE_SCENES queryScene(softwareScene,origin,direction,x,minimum);
+#else
   if ((frame.target.z&1)!=0) queryScene(staticScene,origin,direction,x,minimum);
   if ((frame.target.z&2)!=0) queryScene(dynamicScene,origin,direction,x,minimum);
+#endif
   return x;
 }
 Hit missedHit(vec3 direction,float maximum) {
@@ -617,8 +645,12 @@ Hit closestGeometry(vec3 origin,vec3 direction,float maximum,bool motion) {
 // paint, and covering paint ends the peel at once. The receiver's Hit is
 // built after the peel (Intersection); where the first layer shows as an
 // ordinary surface it is queried again, as only its distance is kept.
-// The peel is one query call site and the receiver and first layer one each:
-// every query (two inlined scene queries) is inlined wherever closest() is.
+// The receiver's query, the peel's and the first layer's are one call site,
+// and so are the Hits built of them: both are inlined wherever closest() is
+// (seven times in the single-sheet stage, where three sites of each were 60%
+// of its code; docs/features/software-ray-query.md). The loop below runs as
+// phases: 0 finds the receiver, 1 peels a layer of paint, 2 builds the
+// receiver's Hit and 3 queries the first layer again and builds its Hit.
 #if WAVEFRONT_PASS==3 && !defined(WAVEFRONT_PLAIN)
 Hit wavefrontPeeled(Hit hit);
 #endif
@@ -629,7 +661,7 @@ float rayMinimum=0;
 bool rayOnly=false;
 Hit closest(vec3 origin,vec3 direction,float maximum,bool motion) {
   Hit hit;
-  Intersection receiver;
+  Intersection receiver,x;
   vec3 firstNg=vec3(0);float firstT=0;
   vec3 color=vec3(0),normal=vec3(0),emission=vec3(0),self=vec3(0);
   vec2 parameters=vec2(0);
@@ -656,118 +688,136 @@ Hit closest(vec3 origin,vec3 direction,float maximum,bool motion) {
 #else
   const bool paint=enableDecals&&(mask&decalInstanceMask)!=0u;
 #endif
-  uint layers=0u;
-  // Step 0 finds the receiver; the steps after it, up to 32 layers of paint.
-  for(uint step=0;step<33;++step) {
-    traceMask=step==0u?(paint?mask&~decalInstanceMask:mask):decalInstanceMask;
-    if(step==0u) {
+  uint layers=0u,peels=0u,phase=0u;
+  bool tint=false;
+  // At most the receiver's query, 32 peels and the two Hits.
+  for(uint iteration=0u;iteration<36u;++iteration) {
+    if(phase!=2u) {
+      traceMask=phase==0u?(paint?mask&~decalInstanceMask:mask):decalInstanceMask;
+      if(phase!=0u)originPaint=passOriginPaint?attach:0;
 #if WAVEFRONT_PASS==3 || WAVEFRONT_PASS==10
       // A shade kernel's one closest() (it stops at a blended layer): its
       // bounce ray's receiver, found by the trace kernel. (The peel kernel's too.)
-      receiver=wavefrontReceiver;
-#else
-      layerOnly=rayOnly;
-      receiver=nearest(origin,direction,maximum,rayMinimum);
-      layerOnly=false;
+      if(phase==0u)x=wavefrontReceiver;
+      else
 #endif
-      if(!paint)break;
+      {
+        layerOnly=phase==0u&&rayOnly;
+        x=nearest(origin,direction,phase==0u?maximum:phase==1u?end:uintBitsToFloat(floatBitsToUint(firstT)+1u),
+          phase==0u?rayMinimum:phase==1u?minimum:0);
+        layerOnly=false;
+      }
+      if(phase!=0u)originPaint=0;
+    }
+    if(phase==0u) {
+      receiver=x;phase=2u;
+      bool peel=paint;
 #if WAVEFRONT_PASS==3 && !defined(WAVEFRONT_PLAIN)
       // The paint peel queue: the peel kernel peeled (wavefrontPeeled below).
-      if(wavefrontPeelQueue)break;
+      if(wavefrontPeelQueue)peel=false;
 #endif
-      end=receiver.t;
-      // Floored like the attachment test below (at most 20 x attach).
-      if(!motion&&dot(leavingNormal,leavingNormal)>0)
-        minimum=attach/max(abs(dot(direction,leavingNormal)),.05);
-      if(minimum>=end)break;
+      if(peel) {
+        end=receiver.t;
+        // Floored like the attachment test below (at most 20 x attach).
+        if(!motion&&dot(leavingNormal,leavingNormal)>0)
+          minimum=attach/max(abs(dot(direction,leavingNormal)),.05);
+        if(minimum<end)phase=1u;
+      }
       continue;
     }
-    originPaint=passOriginPaint?attach:0;
-    Intersection x=nearest(origin,direction,end,minimum);
-    originPaint=0;
-    if(x.surface==~0u)break;
-    // Reflection-only paint (what only a screen camera sees: an eye's iris)
-    // coats only a reflection-only receiver: no other ray shows it.
-    if((surfaces[x.surface].state.w&32768u)!=0u&&
-       (receiver.surface==~0u||(surfaces[receiver.surface].state.w&32768u)==0u)) {
-      minimum=uintBitsToFloat(floatBitsToUint(x.t)+1u);
-      continue;
-    }
-    hit=missedHit(direction,end);surfaceHit(x,direction,hit,motion);
-    // Keep the ray origin fixed. The normal-offset used for lighting rays can
-    // jump through a decal's close receiver at large world coordinates.
-    minimum=uintBitsToFloat(floatBitsToUint(hit.t)+1u);
-    if(layers==0u){firstT=x.t;firstNg=hit.ng;}
-    if(hit.decalMode!=0u) {
-      // mod2x is authored gamma-encoded (128 is neutral): scale so (128/255)^2.2 maps to one.
-      vec3 tint=hit.color.rgb*(hit.decalMode==2u?4.5554:1.);
-      const bool finished=(surfaces[x.surface].state.w&(1u<<30))!=0u;
-      if(finished&&x.surface==run)runTint=min(runTint,tint);
-      else{runBase=through;runTint=tint;run=finished?x.surface:~0u;}
-      through=runBase*runTint;
-      if(finish.x<0&&finished){finish=vec2(hit.rm.x*hit.rm.x,hit.rm.y);finishFilm=hit.film;}
+    if(phase==1u) {
+      if(x.surface==~0u){phase=2u;continue;}
+      // Reflection-only paint (what only a screen camera sees: an eye's iris)
+      // coats only a reflection-only receiver: no other ray shows it.
+      if((surfaces[x.surface].state.w&32768u)!=0u&&
+         (receiver.surface==~0u||(surfaces[receiver.surface].state.w&32768u)==0u)) {
+        minimum=uintBitsToFloat(floatBitsToUint(x.t)+1u);
+        if(++peels>=32u)phase=2u;
+        continue;
+      }
     } else {
-      run=~0u;
-      float weight=remaining*hit.color.a;
-      color+=through*hit.color.a*hit.color.rgb;normal+=weight*hit.n;emission+=through*hit.color.a*hit.emission;
-      self+=through*hit.color.a*hit.self;
-      // A sheet without PBR is diffuse (rough, not metal): its material's
-      // roughness and metallic constants are unset (0), and a displacement's
-      // second texture (a sheet at vertex alpha) turned the rough rock under
-      // it into a mirror where it covered (GMod d2_coast_03's gravel).
-      parameters+=weight*(hit.pbr?vec2(hit.rm.x*hit.rm.x,hit.rm.y):vec2(1,0));
-      remaining*=1-hit.color.a;through*=1-hit.color.a;
-    }
-    lastDecal=hit.t;
-    // Little shows past paint that covers nearly all: the peel ends once
-    // under 1/32 of the layers below would show (a wall under dozens of
-    // translucent blood layers: ~2.5 ms less than 1/1024).
-    if(++layers>=32u||all(lessThan(through,vec3(1./32))))break;
-  }
-  traceMask=mask;
-  hit=missedHit(direction,maximum);
-  if(receiver.surface!=~0u)surfaceHit(receiver,direction,hit,motion);
-  if(hit.t==maximum)hit.t=1e30;
-#if WAVEFRONT_PASS==3 && !defined(WAVEFRONT_PLAIN)
-  if(wavefrontPeelQueue)return paint?wavefrontPeeled(hit):hit;
-#endif
-  if(layers==0u)return hit;
-  // Paint coats the surface right behind it. The gap is measured across the
-  // paint, not along the ray: a grazing ray travels 1/cos further between the
-  // paint and its receiver, and paint lifted an inch stopped being attached
-  // from 60 degrees off the normal (mod2x paint then stood as an opaque grey
-  // quad). The facing term is floored so a ray skimming past the paint's edge
-  // cannot attach it to a surface far behind (at most 20 x attach along the ray).
-  const float facing=max(abs(dot(direction,firstNg)),.05);
-  const bool attached=hit.t<1e30&&!hit.decal&&(hit.t-lastDecal)*facing<=attach;
-  // Multiplicative paint alone (remaining 1: no alpha paint) with nothing
-  // under it has nothing to tint: the ray passes it. Engine-skinned model
-  // decals stand off a curved or flexed surface (a bullet hole past a
-  // barrel's silhouette, blood a face's rest pose ahead of the flexed face;
-  // GMod issue #104), and stood there as grey or skin-coloured surfaces.
-  if(!attached&&remaining==1)return hit;
-  // Unattached decals and layers above translucent receivers retain ordinary
-  // source-over transport. Do not project paint onto the sky or change glass.
-  if(!attached||hit.blended) {
-    const bool tint=attached&&remaining==1;
-    traceMask=decalInstanceMask;originPaint=passOriginPaint?attach:0;
-    Intersection first=nearest(origin,direction,uintBitsToFloat(floatBitsToUint(firstT)+1u),0);
-    traceMask=mask;originPaint=0;
+      traceMask=mask;
 #if WAVEFRONT_PASS==10
-    // The shade kernel shades this layer as the path's receiver.
-    peelFirst=first;peelFlags=2u|(tint?4u:0u);peelThrough=through;
-    return hit;
+      if(phase==3u) {
+        // The shade kernel shades this layer as the path's receiver.
+        peelFirst=x;peelFlags=2u|(tint?4u:0u);peelThrough=through;
+        return hit;
+      }
 #endif
-    hit=missedHit(direction,maximum);
-    if(first.surface!=~0u)surfaceHit(first,direction,hit,motion);
-    hit.decal=false;
-    // Multiplicative paint over glass tints what is seen through it (a sheet
-    // without coverage of its own) instead of standing as an opaque quad.
-    if(tint) {
-      hit.blended=true;hit.blendedDraw=true;hit.tinted=true;
-      hit.color=vec4(through,0);hit.emission=vec3(0);hit.self=vec3(0);
+      if(phase==2u)x=receiver;
     }
-    return hit;
+    hit=missedHit(direction,phase==1u?end:maximum);
+    if(x.surface!=~0u)surfaceHit(x,direction,hit,motion);
+    if(phase==1u) {
+      // Keep the ray origin fixed. The normal-offset used for lighting rays can
+      // jump through a decal's close receiver at large world coordinates.
+      minimum=uintBitsToFloat(floatBitsToUint(hit.t)+1u);
+      if(layers==0u){firstT=x.t;firstNg=hit.ng;}
+      if(hit.decalMode!=0u) {
+        // mod2x is authored gamma-encoded (128 is neutral): scale so (128/255)^2.2 maps to one.
+        vec3 paintTint=hit.color.rgb*(hit.decalMode==2u?4.5554:1.);
+        const bool finished=(surfaces[x.surface].state.w&(1u<<30))!=0u;
+        if(finished&&x.surface==run)runTint=min(runTint,paintTint);
+        else{runBase=through;runTint=paintTint;run=finished?x.surface:~0u;}
+        through=runBase*runTint;
+        if(finish.x<0&&finished){finish=vec2(hit.rm.x*hit.rm.x,hit.rm.y);finishFilm=hit.film;}
+      } else {
+        run=~0u;
+        float weight=remaining*hit.color.a;
+        color+=through*hit.color.a*hit.color.rgb;normal+=weight*hit.n;emission+=through*hit.color.a*hit.emission;
+        self+=through*hit.color.a*hit.self;
+        // A sheet without PBR is diffuse (rough, not metal): its material's
+        // roughness and metallic constants are unset (0), and a displacement's
+        // second texture (a sheet at vertex alpha) turned the rough rock under
+        // it into a mirror where it covered (GMod d2_coast_03's gravel).
+        parameters+=weight*(hit.pbr?vec2(hit.rm.x*hit.rm.x,hit.rm.y):vec2(1,0));
+        remaining*=1-hit.color.a;through*=1-hit.color.a;
+      }
+      lastDecal=hit.t;
+      // Little shows past paint that covers nearly all: the peel ends once
+      // under 1/32 of the layers below would show (a wall under dozens of
+      // translucent blood layers: ~2.5 ms less than 1/1024).
+      if(++layers>=32u||all(lessThan(through,vec3(1./32))))phase=2u;
+      else if(++peels>=32u)phase=2u;
+      continue;
+    }
+    if(phase==3u) {
+      hit.decal=false;
+      // Multiplicative paint over glass tints what is seen through it (a sheet
+      // without coverage of its own) instead of standing as an opaque quad.
+      if(tint) {
+        hit.blended=true;hit.blendedDraw=true;hit.tinted=true;
+        hit.color=vec4(through,0);hit.emission=vec3(0);hit.self=vec3(0);
+      }
+      return hit;
+    }
+    if(hit.t==maximum)hit.t=1e30;
+#if WAVEFRONT_PASS==3 && !defined(WAVEFRONT_PLAIN)
+    if(wavefrontPeelQueue)return paint?wavefrontPeeled(hit):hit;
+#endif
+    if(layers==0u)return hit;
+    // Paint coats the surface right behind it. The gap is measured across the
+    // paint, not along the ray: a grazing ray travels 1/cos further between the
+    // paint and its receiver, and paint lifted an inch stopped being attached
+    // from 60 degrees off the normal (mod2x paint then stood as an opaque grey
+    // quad). The facing term is floored so a ray skimming past the paint's edge
+    // cannot attach it to a surface far behind (at most 20 x attach along the ray).
+    const float facing=max(abs(dot(direction,firstNg)),.05);
+    const bool attached=hit.t<1e30&&!hit.decal&&(hit.t-lastDecal)*facing<=attach;
+    // Multiplicative paint alone (remaining 1: no alpha paint) with nothing
+    // under it has nothing to tint: the ray passes it. Engine-skinned model
+    // decals stand off a curved or flexed surface (a bullet hole past a
+    // barrel's silhouette, blood a face's rest pose ahead of the flexed face;
+    // GMod issue #104), and stood there as grey or skin-coloured surfaces.
+    if(!attached&&remaining==1)return hit;
+    // Unattached decals and layers above translucent receivers retain ordinary
+    // source-over transport. Do not project paint onto the sky or change glass.
+    if(!attached||hit.blended) {
+      tint=attached&&remaining==1;
+      phase=3u;
+      continue;
+    }
+    break;
   }
 #if WAVEFRONT_PASS==10
   peelFlags=1u;peelColor=color;peelNormal=normal;peelEmission=emission;peelSelf=self;peelThrough=through;
@@ -1149,6 +1199,11 @@ bool portalTeleport(uint surface,vec3 p,inout vec3 origin,inout vec3 direction,i
 // its ray is traced again for it.
 // tint: a fog body's refraction tint, w its fog start (MaterialDecode::
 // refractTint in the film's fields; one and zero when none).
+vec4 bodyTint(vec2 body,int surface) {
+  if(body.y<0&&surface>=0&&(surfaces[surface].material.x&16384u)!=0u)
+    return vec4(surfaces[surface].film.yzw,uintBitsToFloat(surfaces[surface].filmMaps.x));
+  return vec4(1,1,1,0);
+}
 vec2 sheetBody(Hit hit,vec3 direction,out vec4 tint) {
   if(hit.sheetIndex!=0u){tint=vec4(1,1,1,0);return vec2(0);}
   vec2 body=hit.thick;int surface=hit.surface;
@@ -1156,10 +1211,33 @@ vec2 sheetBody(Hit hit,vec3 direction,out vec4 tint) {
     Hit traced=cameraHit(offsetRay(hit.p,hit.ng),direction);
     if(traced.t<1e30&&traced.blended){body=traced.thick;surface=traced.surface;}
   }
-  tint=vec4(1,1,1,0);
-  if(body.y<0&&surface>=0&&(surfaces[surface].material.x&16384u)!=0u)
-    tint=vec4(surfaces[surface].film.yzw,uintBitsToFloat(surfaces[surface].filmMaps.x));
+  tint=bodyTint(body,surface);
   return body;
+}
+// What the first pass to walk a raster pixel's sheets (primarySurface) found
+// of its front sheet, for the passes after it in the frame, 16 bytes a pixel
+// after the camera fog pass's results (frame.sheetResults): the body's
+// refractive index and measurement distance (the raster G-buffer holds no
+// material record: a camera ray traced again for it), the distance to the
+// next surface behind along the ray as the body bends it, and the frame's
+// stamp over the body's surface (plus one). Each pass traced those rays anew:
+// eight camera rays a pixel of water, between the indirect pass's start, the
+// opaque pass and the composition.
+layout(buffer_reference,std430,buffer_reference_align=16) buffer SheetBodies { uvec4 pixels[]; };
+SheetBodies sheetBodies() { return SheetBodies(frame.sheetResults+uint64_t(frame.target.x)*frame.target.y*32u); }
+uint sheetBodyStamp() { return (frame.config.z&0x7fffu)|0x8000u; }
+void storeSheetBody(ivec2 pixel,vec2 body,int surface,float behind) {
+  if(surface<-1||surface>=0xffff)return;
+  sheetBodies().pixels[uint(pixel.x)+uint(pixel.y)*frame.target.x]=
+      uvec4(floatBitsToUint(body),floatBitsToUint(behind),sheetBodyStamp()<<16|uint(surface+1));
+}
+bool loadSheetBody(ivec2 pixel,out vec2 body,out int surface,out float behind) {
+  body=vec2(0);surface=-1;behind=0;
+  if(frame.target.w==0||any(lessThan(pixel,ivec2(0))))return false;
+  uvec4 r=sheetBodies().pixels[uint(pixel.x)+uint(pixel.y)*frame.target.x];
+  if(r.w>>16!=sheetBodyStamp())return false;
+  body=uintBitsToFloat(r.xy);behind=uintBitsToFloat(r.z);surface=int(r.w&0xffffu)-1;
+  return !(behind<0); // (also no NaN)
 }
 // A camera ray's direction past a translucent body's surface: refracted by
 // Snell's law (entering, or leaving when the camera is inside a body:
@@ -1168,6 +1246,64 @@ vec3 bodyDirection(Hit hit,vec3 direction,float ior) {
   vec3 n=dot(hit.n,direction)<0?hit.n:-hit.n;
   vec3 r=refract(direction,n,frame.cameraMedium.w>0?ior:1/ior);
   return dot(r,r)>0?normalize(r):direction;
+}
+// The surface behind a raster pixel's sheets (frame.sparseConfig.z: sheet
+// resolve, rtx.native.pathtrace.sheetResolve), 80 bytes a pixel after the
+// front sheets' records (SheetBodies): what primarySurface's walk returns
+// there, left by the front guides pass for the split primary's and the start
+// kernel's lean launches, which then take the pixel as one the G-buffer
+// describes. Without it every pixel of water was the traced launches': the
+// stages with primarySurface's fallbacks inlined, several times the lean
+// ones' time for the same light (2.4 against 0.5 ms and 1.6 against 0.1 ms,
+// water over the screen at 285x160). Planes, by pixel: the point and its
+// distance; the previous point and the lift; the normal, geometric normal,
+// view direction and horizon (octahedral, 16 bits a component); the colour
+// and roughness/metalness as halves, the flags (1 PBR, 2 cacheable, 4 valid
+// history, 8 a blended draw, 16 a view model; the sheets passed << 8; the
+// frame's stamp << 16); the emission and self-illumination as halves, the
+// previous normal. Only a surface these describe whole is recorded: opaque,
+// no paint, film, metal colour, subsurface or body, nothing for a debug view.
+layout(buffer_reference,std430,buffer_reference_align=16) buffer SheetBehinds { uvec4 v[]; };
+SheetBehinds sheetBehinds() { return SheetBehinds(frame.sheetResults+uint64_t(frame.target.x)*frame.target.y*48u); }
+bool sheetResolveActive() { return frame.sparseConfig.z!=0u&&frame.target.w!=0&&frame.splitLocal.w==0; }
+uint behindHalves(float a,float b) { return packHalf2x16(clamp(vec2(a,b),vec2(-65504),vec2(65504))); }
+uint packOctahedral(vec3 n) { return packSnorm2x16(encodeGeometricNormal(n)); }
+vec3 unpackOctahedral(uint n) { return decodeGeometricNormal(unpackSnorm2x16(n)); }
+void storeBehind(ivec2 pixel,Hit hit,uint layers) {
+  if(hit.t>=1e30||hit.blended||hit.decal||hit.sheetIndex!=0u||layers==0u||layers>255u)return;
+  if(hit.film!=vec4(0)||hit.metal!=vec4(0)||hit.sss!=vec4(0)||hit.thick!=vec2(0)||hit.sheetDepth!=vec3(0))return;
+  SheetBehinds records=sheetBehinds();
+  const uint stride=frame.target.x*frame.target.y,index=uint(pixel.x)+uint(pixel.y)*frame.target.x;
+  uint flags=(hit.pbr?1u:0u)|(hit.cacheable?2u:0u)|(hit.historyValid?4u:0u)|(hit.blendedDraw?8u:0u)|(viewModelPath?16u:0u)|
+             layers<<8|sheetBodyStamp()<<16;
+  records.v[index]=uvec4(floatBitsToUint(hit.p),floatBitsToUint(hit.t));
+  records.v[stride+index]=uvec4(floatBitsToUint(hit.previousPosition),floatBitsToUint(hit.lift));
+  records.v[2u*stride+index]=uvec4(packOctahedral(hit.n),packOctahedral(hit.ng),packOctahedral(hit.wo),packOctahedral(hit.horizon));
+  records.v[3u*stride+index]=uvec4(behindHalves(hit.color.r,hit.color.g),behindHalves(hit.color.b,hit.color.a),
+                                   behindHalves(hit.rm.x,hit.rm.y),flags);
+  records.v[4u*stride+index]=uvec4(behindHalves(hit.emission.r,hit.emission.g),behindHalves(hit.emission.b,hit.self.r),
+                                   behindHalves(hit.self.g,hit.self.b),packOctahedral(hit.previousNormal));
+}
+// The record of a pixel whose raster surface is a sheet, if this frame left one.
+bool loadBehind(ivec2 pixel,inout Hit hit,out uint layers) {
+  layers=0u;
+  if(!sheetResolveActive()||!hit.blended||hit.t>=1e30)return false;
+  SheetBehinds records=sheetBehinds();
+  const uint stride=frame.target.x*frame.target.y,index=uint(pixel.x)+uint(pixel.y)*frame.target.x;
+  uvec4 r3=records.v[3u*stride+index];
+  if(r3.w>>16!=sheetBodyStamp())return false;
+  uvec4 r0=records.v[index],r1=records.v[stride+index],r2=records.v[2u*stride+index],r4=records.v[4u*stride+index];
+  hit.p=uintBitsToFloat(r0.xyz);hit.t=uintBitsToFloat(r0.w);
+  hit.previousPosition=uintBitsToFloat(r1.xyz);hit.lift=uintBitsToFloat(r1.w);
+  hit.n=unpackOctahedral(r2.x);hit.ng=unpackOctahedral(r2.y);hit.wo=unpackOctahedral(r2.z);hit.horizon=unpackOctahedral(r2.w);
+  hit.color=vec4(unpackHalf2x16(r3.x),unpackHalf2x16(r3.y));hit.rm=unpackHalf2x16(r3.z);
+  hit.pbr=(r3.w&1u)!=0u;hit.cacheable=(r3.w&2u)!=0u;hit.historyValid=(r3.w&4u)!=0u;hit.blendedDraw=(r3.w&8u)!=0u;
+  viewModelPath=(r3.w&16u)!=0u;layers=(r3.w>>8)&255u;
+  vec2 er=unpackHalf2x16(r4.x),eb=unpackHalf2x16(r4.y),sg=unpackHalf2x16(r4.z);
+  hit.emission=vec3(er,eb.x);hit.self=vec3(eb.y,sg);hit.previousNormal=unpackOctahedral(r4.w);
+  hit.blended=false;hit.decal=false;hit.decalMode=0u;hit.tinted=false;hit.identity=0;hit.thick=vec2(0);
+  hit.sheetIndex=0u;hit.sheetDepth=vec3(0);hit.film=vec4(0);hit.metal=vec4(0);hit.sss=vec4(0);hit.surface=-1;hit.primitive=0u;
+  return true;
 }
 // The pixel's primary surface (raster G-buffer or camera ray, a painted
 // pixel's ray traced again) and, with `sheets`, the first surface behind the
@@ -1188,14 +1324,26 @@ Hit primarySurface(ivec2 pixel,inout vec3 origin,inout vec3 direction,bool sheet
   vec3 traceOrigin=origin,traceDirection=direction;
   bool tieNext=false; // the next trace is the layer behind `hit` (beginNextLayer)
   uint portals=0u,chain=0u;
+  // The front sheet's record (storeSheetBody), once the ray behind it is traced.
+  bool noteBehind=false;vec2 noteBody=vec2(0);int noteSurface=-1;
   Hit hit;
   if(raster) {
     hit=rasterSurface(pixel,origin,true);
+    // Behind its sheets, as the front guides pass left it (sheet resolve):
+    // no walk. (The ray stays the camera's: only a surface is recorded.)
+    if(sheets&&loadBehind(pixel,hit,layers))return hit;
     if(hit.decal||hit.film.x<0){trace=true;record=!hit.decal;traceDirection=normalize(hit.p-origin);}
     // A blended raster layer is traced for its triangle: the layers behind it
     // are found in order after it (beginNextLayer), coplanar ones included.
     // (Measured sheets and retraced materials are traced by rasterSurface.)
-    else if(hit.blended&&hit.t<1e30&&(sheets||primaryLayerKeys)){trace=true;record=true;}
+    else if(hit.blended&&hit.t<1e30&&(sheets||primaryLayerKeys)) {
+      // A body an earlier pass found here bends the ray: the layers behind
+      // it are not tied to its triangle, and its record is all the walk takes
+      // from its camera ray.
+      vec2 knownBody;int knownSurface;float knownBehind;
+      if(sheets&&hit.tinted&&loadSheetBody(pixel,knownBody,knownSurface,knownBehind)&&knownBody.x>=1){hit.thick=knownBody;hit.surface=knownSurface;}
+      else{trace=true;record=true;}
+    }
 #if defined(TEMPORAL) && !defined(PSR_PASS)
     // A sheet seen through ray portals (replaceScreen keeps the first): the
     // layers behind it lie along the line it is seen on, from the camera
@@ -1210,9 +1358,11 @@ Hit primarySurface(ivec2 pixel,inout vec3 origin,inout vec3 direction,bool sheet
       if(tieNext)beginNextLayer(hit,traceOrigin,traceDirection);
       Hit traced=cameraHit(traceOrigin,traceDirection);trace=false;
       endNextLayer();tieNext=false;
+      if(noteBehind&&!body){noteBehind=false;storeSheetBody(pixel,noteBody,noteSurface,traced.t);}
       if(body) {
         body=false;
         vec2 thick=traced.t<1e30&&traced.blended?traced.thick:vec2(0);
+        if(layers==0u){noteBehind=true;noteBody=thick;noteSurface=traced.t<1e30&&traced.blended?traced.surface:-1;}
         if(thick.x>=1){direction=bodyDirection(hit,direction,thick.x);bent=true;}
         origin=offsetRay(hit.p,-hit.ng);traceOrigin=origin;traceDirection=direction;trace=true;++layers;
         continue;
@@ -1239,6 +1389,7 @@ Hit primarySurface(ivec2 pixel,inout vec3 origin,inout vec3 direction,bool sheet
         body=true;traceOrigin=offsetRay(hit.p,hit.ng);traceDirection=direction;trace=true;
         continue;
       }
+      if(layers==0u&&raster){noteBehind=true;noteBody=hit.thick;noteSurface=hit.surface;}
       if(hit.thick.x>=1){direction=bodyDirection(hit,direction,hit.thick.x);bent=true;}
     }
     // The layer behind: along the same ray past this one (nextLayer), unless
@@ -1731,6 +1882,10 @@ PathState pathStart(Hit primary,inout int lobe,inout float probability,bool ligh
   // added once the path is done. They count even when the path's sample died.
   // A translucent layer takes its own count (sheetSkySamples).
   uint skyRays=max(1u,(frame.pathConfig.z>>(primary.blended?16:8))&31u);
+#if WAVEFRONT_PASS==1
+  // (A sheet's: no more than the sky kernel's records hold, wavefrontLocals.)
+  skyRays=min(skyRays,max(3u,max(1u,(frame.pathConfig.z>>8)&31u)));
+#endif
   extraSky=vec3(0);extraSkySpecular=vec3(0);
   // Sky guiding (sky_guiding.glsl) on a diffuse or legacy surface: every sky
   // ray trains its cell's guide, and the extra ones draw from the guide with
@@ -1814,7 +1969,8 @@ PathState pathStart(Hit primary,inout int lobe,inout float probability,bool ligh
   s.atPrimary=lightPrimary;
   // A translucent layer's path (rtx.native.pathtrace.shortSheetPaths) ends
   // at its first hit: the radiance cache's light there however narrow the
-  // path, else the hit's direct light. The layer's own light sampling stays;
+  // path (but for a sharp reflection, which goes one hit further: see the
+  // query), else the hit's direct light. The layer's own light sampling stays;
   // its reflection loses the deeper bounces a miss would have traced (the NRD
   // sample shades the hits seen through glass from its caches alone).
   s.shortPath=primary.blended&&(frame.pathConfig.z&8u)!=0;
@@ -1836,6 +1992,9 @@ void pathSteps(Hit primary,inout PathState s,uint maxBounces,uint untilBounce,
   for(uint step=0;step<561u&&(s.atPrimary||s.bounce<untilBounce);s.going=true,++step) {
     s.going=false;
     Hit hit=primary;
+    // A short path ends at the hit of this step, unless the layer's
+    // reflection is narrower there than the cache's cell (the cache query).
+    bool shortEnds=s.shortPath;
     if(!s.atPrimary) {
     if(s.layers==0)profilePath(1u+min(s.bounce,3u)); // Four depth counters: the last takes every deeper segment.
     pathEmission=any(greaterThan(s.emissiveWeight,vec3(0)));
@@ -1919,7 +2078,15 @@ void pathSteps(Hit primary,inout PathState s,uint maxBounces,uint untilBounce,
     // Sparse paths measure the first vertex themselves; only tails use SHARC.
     if(s.bounce>0&&cacheRadiance(hit,length(hit.p-s.previousVertex)*s.footprintScale,false,cached)) {
 #else
-    if(cacheRadiance(hit,length(hit.p-s.previousVertex)*s.footprintScale,s.shortPath,cached)) {
+    // A short path takes the cache however narrow it is, except at the first
+    // hit of a reflection sharper than the cell there: a smooth sheet (glass)
+    // would mirror the cells themselves, squares of light over the reflected
+    // room. That hit is lit directly and the path goes one segment further,
+    // where the cache answers under the hit's own scattering.
+    const float pathFootprint=length(hit.p-s.previousVertex)*s.footprintScale;
+    if(s.shortPath&&s.bounce==0&&((frame.sharcConfig.x&1u)!=0u||frame.sharcConfig.w!=0u)&&
+       (frame.sharcConfig.x&8u)==0u&&cacheSurface(hit)&&!cacheFootprintFits(hit,pathFootprint))shortEnds=false;
+    if(cacheRadiance(hit,pathFootprint,shortEnds,cached)) {
 #endif
       s.result+=s.throughput*cached;profilePath(7u);break; // Cached outgoing radiance already includes this hit's direct light.
     }
@@ -1929,7 +2096,7 @@ void pathSteps(Hit primary,inout PathState s,uint maxBounces,uint untilBounce,
     // specular emission is left to the path wherever one follows.
     vec3 vertexSpecular;float vertexDistance;
     const bool savedFromPaths=emissiveSpecularFromPaths;
-    emissiveSpecularFromPaths=s.atPrimary?maxBounces>0:s.bounce+1<maxBounces&&!s.shortPath;
+    emissiveSpecularFromPaths=s.atPrimary?maxBounces>0:s.bounce+1<maxBounces&&!shortEnds;
     pathDebugVertex=!s.atPrimary;
     vec3 vertexLight=direct(hit,s.atPrimary,vertexSpecular,vertexDistance);
     pathDebugVertex=false;
@@ -1969,7 +2136,7 @@ void pathSteps(Hit primary,inout PathState s,uint maxBounces,uint untilBounce,
     // Written before the direction is sampled: nothing of it stays live across the sampling.
     if(wavefrontLocalPending)wavefrontLocalMotion(hit,s.throughput,queuedMotion,lighting,unshadowed,queuedLike);
 #endif
-    if(++s.bounce>=maxBounces||s.shortPath){profilePath(8u);break;}
+    if(++s.bounce>=maxBounces||shortEnds){profilePath(8u);break;}
     vec3 hitSpecular;
     vec3 hitWeight=materialSample(hit,s.direction,hitSpecular);
     coneSpread=min(coneSpread+coneExpansion(samplePdf),2*3.14159265);
@@ -2272,6 +2439,15 @@ SheetTransport packSheet(vec3 light,vec3 specular,float distance) {
   return SheetTransport(packHalf2x16(light.rg),packHalf2x16(vec2(light.b,specular.r)),packHalf2x16(specular.gb),
                         packHalf2x16(vec2(min(distance,65504),0)));
 }
+// A sheet's path from the wavefront kernels (sheetRound), in the same place
+// until the sheet lighting pass has added it to the sheet's own light: its
+// radiance and specular part per unit of the sheet's material factor.
+SheetTransport packSheetPath(vec3 light,vec3 specular,float distance) {
+  SheetTransport t=packSheet(light,specular,distance);
+  t.d=packHalf2x16(vec2(min(distance,65504),1));
+  return t;
+}
+bool sheetPathQueued(SheetTransport t) { return unpackHalf2x16(t.d).y!=0; }
 vec3 unpackSheet(SheetTransport t,out vec3 specular,out float distance) {
   vec2 rg=unpackHalf2x16(t.rg),bs=unpackHalf2x16(t.bs),sg=unpackHalf2x16(t.sg),d=unpackHalf2x16(t.d);
   specular=vec3(bs.y,sg);distance=d.x;return vec3(rg,bs.x);
@@ -2552,15 +2728,24 @@ IndirectPrimary loadFinish(uint index,out vec3 extraSky,out vec3 extraSkySpecula
 // whether the path's first bounce follows.
 bool wavefrontStart(Hit primary,ivec2 pixel,uint index,vec3 diffuseFactor,vec3 specularFactor,out bool sky) {
   sky=false;
-  if(!(primary.t<1e30&&!primary.blended)) {
+  if(!sheetRound&&!(primary.t<1e30&&!primary.blended)) {
     wavefrontStore(0u,index,uvec4(0));
     IndirectResults(frame.indirectResults).pixels[index]=packIndirect(vec3(0),0,rng);
     clearIndirect(pixel,0);
     return false;
   }
-  Hit lit;IndirectPrimary p=indirectPrimary(primary,diffuseFactor,specularFactor,lit);
-  float probability;
-  int lobe=primaryLobe(p.diffuseProbability,pixel,frame.config.z,0u,probability),selected=lobe;
+  Hit lit;IndirectPrimary p;
+  float probability=1;
+  int lobe=-1;
+  if(sheetRound) {
+    // A front sheet's path (the caller's sheetPathEligible): the sheet's
+    // lobes as one, as the sheet lighting pass samples them.
+    lit=primary;p=IndirectPrimary(vec3(1),vec3(1),vec3(1),vec3(1),primary.rm.x,0,0,1,primary.pbr,false);
+  } else {
+    p=indirectPrimary(primary,diffuseFactor,specularFactor,lit);
+    lobe=primaryLobe(p.diffuseProbability,pixel,frame.config.z,0u,probability);
+  }
+  int selected=lobe;
   vec3 firstDir,extraSky,extraSkySpecular;
 #if WAVEFRONT_PASS==1
   wavefrontIndex=index;
@@ -2835,6 +3020,7 @@ void wavefrontSky() {
   vec3 origin=uintBitsToFloat(a.xyz),first=vec3(0),extra=vec3(0),extraSpecular=vec3(0);
   WavefrontShadows records=wavefrontShadows();
   uint skyRays=max(1u,(frame.pathConfig.z>>8)&31u);
+  if(sheetRound)skyRays=min(max(1u,(frame.pathConfig.z>>16)&31u),max(3u,skyRays));
   // One shadow() call site for every ray.
   for(uint k=0u;k<skyRays;++k) {
     uvec4 r=records.v[k*frame.wavefrontStride+index];
@@ -3118,7 +3304,10 @@ void wavefrontShadowEnqueue(uint index,bool add) {
 bool wavefrontFinish(ivec2 pixel,uint index,out IndirectResult result) {
   bool traced;PathState s=loadPath(index,traced);
   result=IndirectResult(vec3(0),rng,0);
-  if(!traced)return false;
+  if(!traced) {
+    if(sheetRound)SheetResults(frame.sheetResults).pixels[index]=packSheet(vec3(0),vec3(0),0);
+    return false;
+  }
   Hit primary=wavefrontPrimary(s);
   vec3 extraSky,extraSkySpecular,firstDir,specularRatio;float probability;
   IndirectPrimary p=loadFinish(index,extraSky,extraSkySpecular,firstDir,probability,specularRatio);
@@ -3126,6 +3315,10 @@ bool wavefrontFinish(ivec2 pixel,uint index,out IndirectResult result) {
   s.specularWeight=specularRatio;s.weight=vec3(1);
   vec3 sampleSpecular;
   vec3 sampleLight=pathFinish(primary,s,s.dead,extraSky,extraSkySpecular,probability,sampleSpecular);
+  if(sheetRound) {
+    SheetResults(frame.sheetResults).pixels[index]=packSheetPath(sampleLight,sampleSpecular,s.pathDistance);
+    return false;
+  }
   indirectSample(pixel,0u,p,sampleLight,sampleSpecular,firstDir,s.pathDistance,result);
   indirectEnd(pixel,p,result);
   result.state=rng;
@@ -3434,9 +3627,15 @@ vec3 sheetFilm(Hit hit,float ior) {
 // passes the rest unabsorbed. alpha: the share of the sheet's surface light;
 // through: what passes to the layers behind; direction: bent for them.
 // A thin film (sheetFilm) takes the place of the body's Fresnel.
+// sheetBodyAt: the pixel whose front sheet this is (an earlier pass's record
+// of it, loadSheetBody, in place of the two rays), or -1.
+ivec2 sheetBodyAt=ivec2(-1);
 bool thickSheet(Hit hit,inout vec3 direction,inout float alpha,inout vec3 through) {
   vec4 refractTint;
-  vec2 body=sheetBody(hit,direction,refractTint);
+  vec2 body;int knownSurface;float knownBehind;
+  bool known=hit.sheetIndex==0u&&hit.tinted&&loadSheetBody(sheetBodyAt,body,knownSurface,knownBehind);
+  if(known)refractTint=bodyTint(body,knownSurface);
+  else body=sheetBody(hit,direction,refractTint);
   if(body.x<1||body.y==0)return false;
   bool inside=frame.cameraMedium.w>0;
   float f0=(body.x-1)/(body.x+1);f0*=f0;
@@ -3447,15 +3646,16 @@ bool thickSheet(Hit hit,inout vec3 direction,inout float alpha,inout vec3 throug
   else bent=normalize(bent);
   vec3 passed=vec3(1);
   if(!inside) {
-    Hit behind=cameraHit(offsetRay(hit.p,-hit.ng),bent);
+    float behindT=knownBehind;
+    if(!known)behindT=cameraHit(offsetRay(hit.p,-hit.ng),bent).t;
     // Fog (body.y < 0) by the depth behind the surface along the line of
     // sight as Source measures it, unbent: the refracted ray's depth over the
     // view's cosine (at most 20 times the depth).
-    float t=behind.t;
+    float t=behindT;
     if(body.y<0)t*=abs(dot(bent,n))/max(abs(dot(direction,n)),.05);
     // A fog start (refractTint.w) moves where the fog begins: (t - start) / (end - start).
-    if(body.y<0)passed=behind.t<1e30?vec3(clamp((-body.y-t)/(-body.y-refractTint.w),0,1))*refractTint.rgb:vec3(0);
-    else passed=behind.t<1e30?bodyTransmittance(hit.color.rgb,t,body.y):vec3(0);
+    if(body.y<0)passed=behindT<1e30?vec3(clamp((-body.y-t)/(-body.y-refractTint.w),0,1))*refractTint.rgb:vec3(0);
+    else passed=behindT<1e30?bodyTransmittance(hit.color.rgb,t,body.y):vec3(0);
   }
   through=(1-fresnel)*passed;
   alpha=1-dot(through,vec3(.2126,.7152,.0722));
@@ -3918,7 +4118,24 @@ void opaqueLocal(Hit lit,bool sssMoved,vec3 sssTint,float sssSpecular,out vec3 l
 #ifdef XR_EYE_PASS
 layout(buffer_reference,std430,buffer_reference_align=16) buffer XrEyeTexels { uvec4 data[]; };
 #endif
+// Whether the sheet round starts the path of this pixel's front sheet (the
+// raster G-buffer's surface): one sheet, as the G-buffer holds it, whose one
+// path the sheet lighting pass would trace. The others stay that pass's.
+bool sheetPathEligible(ivec2 pixel,Hit hit) {
+  if(frame.target.w==0||frame.config.x!=1u||frame.config.y==0u||primaryTraced)return false;
+  if(abs(imageLoad(worldColor,pixel).a)!=1)return false;
+  if(!(hit.t<1e30&&hit.blended&&hit.pbr)||hit.decal||hit.film.x<0||additiveLayer(hit))return false;
+#if defined(TEMPORAL) && !defined(PSR_PASS)
+  if(loadScreen(pixel).shown)return false;
+#endif
+  return true;
+}
 void main() {
+#ifdef HARDWARE_STAGE_STUB
+  // -Dpathtrace_hardware_shaders=false: this stage stands in for one a build
+  // for devices without ray queries never runs.
+  return;
+#endif
   ivec2 pixel=ivec2(gl_GlobalInvocationID.xy);
   shadingPixel=pixel;
 #ifdef SPARSE_COMPACT_PASS
@@ -4087,6 +4304,29 @@ void main() {
   primaryLayerKeys=false;
   uint passed;Hit primary=primarySurface(pixel,origin,direction,false,passed);
   frontGuides(primary,pixel);
+  // Sheet resolve: behind a translucent body alone in front (water), the
+  // surface the camera ray meets as the body bends it, once for the passes
+  // after this one (storeBehind, storeSheetBody), as primarySurface's walk
+  // finds it; the walk itself here (its loop, the portals, the layers' ties)
+  // took this pass from 0.1 to 5.9 ms. Other sheets (untinted, layered, a
+  // view model's, a mirror's or a screen's pixel) stay the walk's.
+  if(!sheetResolveActive()||!primary.blended||primary.t>=1e30||!primary.tinted||primary.film.x!=0||viewModelPath||
+     screenSheets||loadMirror(pixel).replaced||loadScreen(pixel).shown)return;
+  // The body, of the sheet's surface: a query no longer than back to it (the
+  // raster G-buffer holds no material record).
+  const vec3 above=offsetRay(primary.p,primary.ng);
+  const Intersection sheet=nearest(above,direction,4*dot(above-primary.p,primary.ng)/max(abs(dot(direction,primary.ng)),1e-3),0);
+  if(sheet.surface==~0u||(surfaces[sheet.surface].state.w&10)!=10||surfaces[sheet.surface].pbr.w==0)return;
+  const vec2 body=unpackHalf2x16(floatBitsToUint(surfaces[sheet.surface].pbr.w));
+  if(body.x<1)return;
+  const vec3 bent=bodyDirection(primary,direction,body.x);
+  const Hit behind=cameraHit(offsetRay(primary.p,-primary.ng),bent);
+  // (A ray portal's opening behind it: the walk goes on from its partner.)
+  vec3 portalOrigin=behind.p,portalDirection=bent;uint portals=0u,chain=0u;
+  if(behind.t<1e30&&behind.surface>=0&&
+     portalTeleport(uint(behind.surface),behind.p,portalOrigin,portalDirection,portals,chain,frame.rayPortalConfig.x))return;
+  storeSheetBody(pixel,body,int(sheet.surface),behind.t);
+  storeBehind(pixel,behind,1u);
   return;
 #elif defined(SHEET_LIGHTING_PASS)
   // The front sheet's light for the single-sheet composition pass: its direct
@@ -4130,12 +4370,33 @@ void main() {
   if(lit) {
     skipSheetLocal=hit.pbr&&(frame.pathConfig.z&3u)==0;
     // One continuation call site: sample 0 lights the sheet itself.
-    for(uint i=0;i<max(traces,1u);++i) {
-      vec3 d,s,pd,ps;float t,pdist;
-      vec3 r=continuation(hit,-1,1.,d,t,s,i==0,traces==0?0u:frame.config.y,pd,ps,pdist);
-      if(i==0){light+=pd;specular+=ps;distance=nearestDistance(distance,pdist);}
-      if(patchTrace)traced=vec4(r,t);
-      else if(traces!=0){light+=materialFactor(hit)*r/float(traces);specular+=materialFactor(hit)*s/float(traces);distance=nearestDistance(distance,t);}
+    // The sheet's own light here, and its paths from their first hit on
+    // (pathStart without lightPrimary): not through continuation's one
+    // direct() call inside the steps' loop. A turn of that loop for the
+    // primary alone cost more than the light it sampled (software ray
+    // queries, Quadro T1000, water over the screen at 285x160: this pass
+    // 5.7 -> 4.8 ms; direct() called from here is 0.3 ms of it).
+    const uint bounces=traces==0u?0u:frame.config.y;
+    emissiveSpecularFromPaths=bounces>0u;
+    light=direct(hit,true,specular,distance);
+    emissiveSpecularFromPaths=false;
+    // The sheet round traced its path (packSheetPath): none here.
+    const SheetTransport queued=SheetResults(frame.sheetResults).pixels[index];
+    if(sheetRound&&traces==1u&&!patchTrace&&sheetPathQueued(queued)) {
+      vec3 s;float t;
+      const vec3 r=unpackSheet(queued,s,t);
+      light+=materialFactor(hit)*r;specular+=materialFactor(hit)*s;distance=nearestDistance(distance,t);
+      traces=0u;
+    }
+    for(uint i=0;i<traces;++i) {
+      vec3 d,s=vec3(0),unusedLight,unusedSpecular,extraSky,extraSkySpecular;float unusedDistance,probability=1;int lobe=-1;
+      PathState path=pathStart(hit,lobe,probability,false,bounces,d,extraSky,extraSkySpecular);
+      // (The first path's sample dead at the sheet: its sky rays count as a path's, unclamped apart.)
+      const bool early=path.dead&&i!=0u;
+      if(!path.dead)pathSteps(hit,path,bounces,bounces,unusedLight,unusedSpecular,unusedDistance);
+      vec3 r=pathFinish(hit,path,early,extraSky,extraSkySpecular,probability,s);
+      if(patchTrace)traced=vec4(r,path.pathDistance);
+      else{light+=materialFactor(hit)*r/float(traces);specular+=materialFactor(hit)*s/float(traces);distance=nearestDistance(distance,path.pathDistance);}
     }
     skipSheetLocal=false;
   }
@@ -4194,6 +4455,10 @@ void main() {
 #endif
   return;
 #endif
+#if WAVEFRONT_PASS==1 || WAVEFRONT_PASS==4
+  // The sheet round: over the tiles with a sheet, as the sheet lighting pass.
+  if(sheetRound&&frame.sheetTiles!=0){pixel=sheetTilePixel(gl_WorkGroupID.x);shadingPixel=pixel;}
+#endif
   if(any(greaterThanEqual(pixel,ivec2(frame.target.xy))))return;
   const uint index=uint(pixel.x)+uint(pixel.y)*frame.target.x;
 #if WAVEFRONT_PASS==4
@@ -4213,8 +4478,13 @@ void main() {
   // them. Both tell from the G-buffer whose a pixel is (primarySurface's own
   // conditions); a pixel left to the other launch starts no path here.
   uint passed=0u;Hit primary;bool startSkipped=false;
-  if(primaryRole!=0u) {
+  if(sheetRound) {
     primary=rasterSurface(pixel,origin,false);
+    startSkipped=!sheetPathEligible(pixel,primary);
+    primary.wo=-direction;
+  } else if(primaryRole!=0u) {
+    primary=rasterSurface(pixel,origin,false);
+    loadBehind(pixel,primary,passed); // (behind its sheets: no longer one)
     const bool traced=frame.target.w==0||primaryTraced||primary.decal||primary.film.x<0||primary.blended;
     startSkipped=traced!=(primaryRole==1u);
     if(primaryRole==1u&&traced)primary=primarySurface(pixel,origin,direction,true,passed);
@@ -4232,7 +4502,10 @@ void main() {
 #endif
 #if WAVEFRONT_PASS==1
   bool sky=false,going=false;
+  // (A sheet's path: its own sequence, after the sheet lighting pass's.)
+  if(sheetRound)rng=hash(imageLoad(backgroundTransmission,pixel).a^0x73686566u);
   if(!startSkipped)going=wavefrontStart(primary,pixel,index,diffuseFactor,specularFactor,sky);
+  else if(sheetRound)wavefrontStore(0u,index,uvec4(0)); // no path: the sheet lighting pass's
   wavefrontEnqueue(0u,index,going);
   // The sky kernel's list: list 1 until the first shade kernel.
   wavefrontEnqueue(1u,index,sky);
@@ -4475,11 +4748,13 @@ void main() {
     producedLocal=PrimaryLocals(frame.primaryLocal).data[primaryIndex];
     producedSpecular=PrimaryLocals(frame.primaryLocal).data[primaryIndex+1u];
     primary=rasterSurface(pixel,origin,false);
+    loadBehind(pixel,primary,sheetCount);
     diagnostic=frame.splitLocal.w!=0?debugGeometry(primary,pixel):vec3(0);
   } else if(primaryProducer) {
     // primarySurface's own conditions (as the wavefront start kernel's split)
     // tell from the G-buffer a pixel it would trace.
     primary=rasterSurface(pixel,origin,false);
+    loadBehind(pixel,primary,sheetCount); // (the consumer's then: loadBehind)
     if(frame.target.w==0||primaryTraced||primary.decal||primary.film.x<0||primary.blended) {
       PrimaryLocals(frame.primaryLocal).data[primaryIndex+2u]=uvec4(0u,1u,0u,0u);
       primaryList(pixel);
@@ -4891,6 +5166,7 @@ void main() {
       bool filmSheet=hit.tinted&&hit.film.x>0;
       vec3 sheetSpecular=filmSheet?min(surfaceSpecular,max(surfaceLight-hit.emission,vec3(0))):vec3(0);
       if(filmSheet&&hit.thick.x<1)through*=1-sheetFilm(hit,1.5);
+      sheetBodyAt=layer==0u?pixel:ivec2(-1);
       if(hit.sheetIndex!=0u)through=sheetOptics(hit,abs(dot(hit.n,layerDirection))).transmission;
       else if(hit.tinted&&thickSheet(hit,layerDirection,hit.color.a,through)) {
 #if defined(TEMPORAL) && defined(SINGLE_SHEET_PASS)
@@ -4987,7 +5263,11 @@ void main() {
   // the sheets to the surface behind them.
   imageStore(sheetTransmittance,pixel,vec4(signedCount<0?vec3(0):guideTint,1));
   float opaqueZ=imageLoad(guideDepth,pixel).x;
-  if(sheetCount!=0) {
+  // The raster depth is that surface's (blended draws write none: compositionDepth).
+  if(sheetCount!=0&&frame.target.w!=0&&depth<1) {
+    vec4 behind=frame.inverseCamera*vec4((vec2(pixel)+vec2(0.5))/vec2(frame.target.xy)*2-1,depth,1);
+    opaqueZ=abs((temporal.view*vec4(behind.xyz/behind.w,1)).z);
+  } else if(sheetCount!=0) {
     opaqueZ=1e10;
     vec2 centerNdc=(vec2(pixel)+vec2(0.5))/vec2(frame.target.xy)*2-1;
     vec4 centerNear=frame.inverseCamera*vec4(centerNdc,0,1);

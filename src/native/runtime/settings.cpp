@@ -389,6 +389,8 @@ namespace remix::config {
         TRACE(regirCellSize, .125f, 16);
         TRACE(sparseRendering, 0, 1);
         TRACE(sheetTiles, 0, 1);
+        TRACE(sheetResolve, 0, 1);
+        TRACE(sheetPathQueue, 0, 1);
         TRACE(sparseAdaptiveRate, 0, 1);
         TRACE(sparseSamplingRate, .0625f, 1);
         TRACE(sparseResolutionExponent, 0, 1);
@@ -507,6 +509,9 @@ namespace remix::config {
         TRACE(sky, 0, 1);
         TRACE(forceRebuild, 0, 1);
         TRACE(fsrSharpness, 0, 1);
+        TRACE(lightingScale, 1, 4);
+        TRACE(lightingScaleDebug, 0, 5);
+        TRACE(lightingScaleFrames, 0, 32);
         TRACE(localDirectClamp, 0, 1000000);
         TRACE(indirectClamp, 0, 1000000);
         TRACE(relativeClamps, 0, 1);

@@ -5,6 +5,8 @@
 #include "pathtrace/frame_tables.h"
 #include "pathtrace/renderer.h"
 #include "pathtrace/shader_code.h"
+#include "pathtrace/software_bvh.h"
+#include <unordered_map>
 #include "pathtrace/tlas_policy.h"
 #include "pathtrace/volume_policy.h"
 #include "scene/portals.h"
@@ -47,6 +49,8 @@ namespace remix::trace::detail {
     featureCameraFogPass = 2048,
     // Its scattered light at half resolution (TraceOptions::volumetricHalfResolution, pathtrace.comp cameraFogHalf).
     featureCameraFogHalf = 4096,
+    // The wavefront kernels' turn for the front sheets' paths, and the sheet lighting pass after it (pathtrace.comp sheetRound).
+    featureSheetRound = 16384,
     // The single-sheet composition over the layered tiles, their layered pixels alone (pathtrace.comp
     // layeredComposition).
     featureLayeredComposition = 8192,
@@ -115,9 +119,19 @@ namespace remix::trace::detail {
         destroy(device, handle, nullptr);
     }
   };
+  // Bounds of the software bottom levels by address, for the top level build.
+  struct SoftwareBounds {
+    float low[3], high[3];
+  };
+  using SoftwareBoundsTable = std::unordered_map<VkDeviceAddress, SoftwareBounds>;
   struct Accel {
     VkDevice device;
     PFN_vkDestroyAccelerationStructureKHR destroy;
+    // Without ray queries (PathTracer::Gpu::software): no handle; the words
+    // of a software structure (pathtrace/software_bvh.h), which address is
+    // of, and the table its bounds are listed in (bottom levels).
+    std::shared_ptr<Buffer> software;
+    std::shared_ptr<SoftwareBoundsTable> softwareBounds;
     std::shared_ptr<Arena> arena;
     std::shared_ptr<const Micromap> micromap; // Referenced by this BLAS's geometries.
     VkDeviceSize offset = 0, size = 0;
@@ -126,6 +140,8 @@ namespace remix::trace::detail {
     ~Accel() {
       if (handle)
         destroy(device, handle, nullptr);
+      if (softwareBounds)
+        softwareBounds->erase(address);
       if (arena)
         arena->release(offset, size);
     }
@@ -193,7 +209,7 @@ namespace remix::trace::detail {
     uint64_t cameraNodes = 0, cameraLeaves = 0;
     uint32_t cameraCull[4] = {};
     // Sparse rendering (sparse.cpp): the selected pixels, their count and
-    // indirect dispatch. sparseConfig: active, threshold levels passed of 256.
+    // indirect dispatch. sparseConfig: active, threshold levels passed of 256, the sheet resolve active.
     uint64_t sparseList = 0, sparseCount = 0;
     uint32_t sparseConfig[4] = {};
     // Volumetrics (volume.cpp, volume.glsl). volumeConfig: active, cells per
@@ -378,6 +394,20 @@ namespace remix {
 
     VkPhysicalDevice physical = VK_NULL_HANDLE;
     VkDevice device = VK_NULL_HANDLE;
+    // The device has no ray queries: acceleration structures are built on the
+    // CPU (pathtrace/software_bvh.h) and the shaders traverse them
+    // (trace::setSoftwareRayQuery). None of the acceleration structure
+    // entry points below are loaded.
+    bool software = false;
+    std::shared_ptr<trace::detail::SoftwareBoundsTable> softwareBounds =
+        std::make_shared<trace::detail::SoftwareBoundsTable>();
+    // A software structure's words in device memory, as an Accel.
+    std::shared_ptr<Accel> softwareAcceleration(VkCommandBuffer command, trace::software::Structure &structure,
+                                                bool bottom);
+    // refit: the instances of the last build, moved (the TLAS policy's update).
+    struct Tlas;
+    void buildSoftwareTop(VkCommandBuffer command, Tlas &top,
+                          const std::vector<VkAccelerationStructureInstanceKHR> &instances, bool refit);
     VkPhysicalDeviceMemoryProperties memory = {};
     VkPhysicalDeviceProperties properties = {};
     VkPhysicalDeviceAccelerationStructurePropertiesKHR asProperties = {
@@ -482,6 +512,12 @@ namespace remix {
       size_t bytes = 0;
       VkPipelineLayout layout = VK_NULL_HANDLE;
       std::map<uint32_t, std::pair<VkPipeline, bool>> specialized;
+      // A variant still compiling is asked for again only from this frame
+      // (Gpu::sequence): each request builds its whole key, shader code
+      // included, and a driver that takes minutes a pipeline (the software
+      // ray query stages) otherwise costs every frame that for each variant.
+      std::map<uint32_t, uint64_t> retryAt;
+      static constexpr uint64_t retryFrames = 16;
       bool supportsGuiding = true;
       bool supportsRoulette = true;
       bool preferFirstHit = true;
@@ -677,8 +713,11 @@ namespace remix {
       float jitter[2] = {};
       uint32_t surfaceIndex = 0, stableDepth = 0;
       std::array<float, 4> reverseDepth{};
+      // The geometry pass of TraceOptions::lightingScale (x > 0): the texture
+      // footprint's scale and the pass's size, in place of the frame's.
+      std::array<float, 4> geometry{};
     };
-    static_assert(sizeof(PrimaryPush) == 96);
+    static_assert(sizeof(PrimaryPush) == 112);
     std::array<float, 4> primaryReverseDepth{};
     // The frame's primary draws (the frame tables' static prefix, then the rest).
     size_t primaryCount() const { return tables.primaryCount(); }
@@ -693,9 +732,26 @@ namespace remix {
     bool viewEffectsValid = false;
     VkRenderPass primaryPass[2] = {};
     VkFramebuffer primaryFramebuffer[2] = {};
+    // TraceOptions::lightingScale: the G-buffer at the upscaler's render size
+    // (position, normal, albedo, previous position, emission, PBR; pass 0's
+    // render pass and pipeline), while `extent` and everything traced are
+    // 1/scale of it. Null and zero without.
+    std::unique_ptr<Image> geometry[6];
+    VkFramebuffer geometryFramebuffer = {};
+    // The lighting's G-buffer is then the geometry's, one pixel of every
+    // scale x scale taken (a nearest blit), where the formats can be blitted;
+    // otherwise it is rasterized as well.
+    bool geometryPick = false;
+    bool pickPrimary = true; // not with lightingScaleDebug 5
+    VkExtent2D geometryExtent = {};
+    float geometryJitter[2] = {};
+    uint32_t lightingScaleRequested = 1;
     // 0, 1: the G-buffer's and the stable depth's; 2: the G-buffer's for
     // backdrop portals (remixapi_InstanceInfoBackdropEXT).
-    VkPipeline primaryPipeline[3] = {};
+    // 0: the G-buffer, 1: the stable depth, 2: backdrop portals' depth; the
+    // G-buffer with depth tested before shading: 3: surfaces that discard
+    // nowhere, 4: the depth of those that may, 5: their shading at that depth.
+    VkPipeline primaryPipeline[6] = {};
     VkPipelineLayout primaryLayout{};
     bool primaryInitialized = false;
     void createPrimary(VkFormat depthFormat, VkImageView depthView);
@@ -1015,6 +1071,8 @@ namespace remix {
       std::vector<scene::Matrix> bones;
       std::vector<uint64_t> attributeHashes; // GeometryScratch::attributeHashes of vertices
       std::vector<uint64_t> normalHashes;    // GeometryScratch::normalHashes of vertices
+      // Software: a deforming view's BLAS tree, kept for refits (convertMesh).
+      std::shared_ptr<trace::software::BottomBuilder> softwareBuilder;
       uint64_t fingerprint = 0, lastUse = 0;
       uint64_t contentDigest = 0; // REMIX_FRAME_DIGEST only: hash of the uploaded data.
       // GPU skinning (commitSkin), per surface: the bind pose as shading
@@ -1051,6 +1109,10 @@ namespace remix {
       std::vector<uint8_t> micromapData;
       std::vector<scene::OpacityMicromap::Triangle> micromapTriangles;
       uint64_t micromapHash = 0;
+      // MeshConversion::software: the BLAS, built by the conversion, and
+      // whether that was a refit.
+      trace::software::Structure bottom;
+      bool bottomRefitted = false;
       size_t bytes() const {
         size_t size = content.capacity() + shading.capacity() * sizeof(std::vector<TraceVertex>) +
                       (vertexOffsets.capacity() + indexOffsets.capacity()) * sizeof(VkDeviceSize) +
@@ -1077,6 +1139,8 @@ namespace remix {
       // Only the bones moved and the bind pose is uploaded: skinned on the
       // GPU (commitSkin), with no CPU geometry.
       bool gpuSkin = false;
+      // PathTracer::Gpu::software: convertMesh also builds data.bottom.
+      bool software = false;
       // The view's mesh, unchanged since its last conversion, with other bones.
       bool bonesOnly = false;
       std::shared_ptr<Geometry> previousGeometry;
@@ -1108,6 +1172,8 @@ namespace remix {
       std::shared_ptr<Accel> accel;
       std::unique_ptr<Buffer> instances;
       trace::TlasPolicy policy;
+      // Software: the top level's tree, kept for refits.
+      std::unique_ptr<trace::software::TopBuilder> softwareBuilder;
       // Combined TLAS only: the combinedStaticStamp whose static instances
       // this slot's instance buffer already holds (0: none).
       uint64_t prefix = 0;

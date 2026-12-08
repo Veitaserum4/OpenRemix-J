@@ -86,9 +86,9 @@ BACKENDS = {
     'forward': ('forward', 'vulkan1.1', ('vert', 'lightmapVert', 'frag', 'prepassedFrag', 'inlineFrag', 'inlinePrepassedFrag', 'viewModelFrag', 'viewModelEarlyFrag', 'cluster', 'clusterCovered', 'shadowVert', 'shadowFrag', 'opaqueDepthFrag', 'localShadowVert', 'localShadowFrag', 'depthBatchVert', 'depthBatchFrag', 'compositeVert', 'compositeFrag', 'compositeSingle', 'ssrFrag', 'prepassedSsrFrag', 'ssrResolve', 'ssrResolveSingle', 'ssrReduce', 'ssrTrace', 'ssrFilter', 'ssrFilterSingle', 'opaqueCull', 'opaqueTiles', 'opaqueTilesSingle')),
     # Shared with the raster fallback, which supports Vulkan 1.1 devices.
     'postfx': ('postfx', 'vulkan1.1', ('meter', 'resolve', 'down', 'up')),
-    'upscale': ('upscale', 'vulkan1.2', ('comp', 'vert', 'frag', 'hdr10', 'hdrUi', 'hostEdgeMask', 'hostEdge', 'xrEye')),
+    'upscale': ('upscale', 'vulkan1.2', ('comp', 'vert', 'frag', 'hdr10', 'hdrUi', 'hostEdgeMask', 'hostEdge', 'xrEye', 'lighting')),
     'raster': ('raster', 'vulkan1.1', ('vert', 'frag', 'haloMask', 'haloVert', 'haloBlur', 'haloComposite', 'maskWithin', 'maskOverlay', 'spriteVert', 'spriteFrag', 'skyComposite', 'infectedVert', 'infectedFrag')),
-    'pathtrace': ('trace', 'vulkan1.2', ('vert', 'frag', 'comp', 'temporal', 'transparency', 'temporalTransparency', 'frontGuides', 'psr', 'regirPresample', 'volumeUpdate', 'orcaSparse', 'sharcOrcaSparse', 'singleTransparency', 'singleTemporalTransparency', 'sharcSingleTransparency', 'sharcSingleTemporalTransparency', 'confidence', 'gbufferVert', 'gbufferFrag', 'depthFrag', 'portalFrag', 'sharcUpdate', 'sharcResolve', 'sharcQuery', 'sharcTransparency', 'sharcTemporal', 'sharcTemporalTransparency', 'sharcConfidence', 'sigmaTemporal', 'sharcSigmaTemporal', 'localTemporal', 'localSigmaTemporal', 'sharcLocalTemporal', 'sharcLocalSigmaTemporal', 'splitLocalTemporal', 'splitLocalSigmaTemporal', 'sharcSplitLocalTemporal', 'sharcSplitLocalSigmaTemporal', 'splitLocalDirect', 'splitRestirInitial', 'splitRestirSpatial', 'indirectTemporal', 'sharcIndirectTemporal', 'vertexAssemble', 'vertexSkin', 'vertexWound', 'sparseCompact', 'sparseArgs', 'sheetTiles', 'plainComposition', 'plainCompositionTemporal', 'indirect', 'sharcIndirect', 'sheetLighting', 'sheetLightingTemporal', 'sharcSheetLighting', 'sharcSheetLightingTemporal', 'wavefrontStartTemporal', 'wavefrontTraceTemporal', 'wavefrontShadeTemporal', 'wavefrontFinishTemporal', 'sharcWavefrontStartTemporal', 'sharcWavefrontTraceTemporal', 'sharcWavefrontShadeTemporal', 'sharcWavefrontFinishTemporal', 'wavefrontTailTemporal', 'sharcWavefrontTailTemporal', 'wavefrontArgs', 'wavefrontShadowTemporal', 'sharcWavefrontShadowTemporal', 'wavefrontShadeDeferTemporal', 'sharcWavefrontShadeDeferTemporal', 'wavefrontSkyTemporal', 'sharcWavefrontSkyTemporal', 'wavefrontShadePlainTemporal', 'sharcWavefrontShadePlainTemporal', 'wavefrontShadeDeferPlainTemporal', 'sharcWavefrontShadeDeferPlainTemporal', 'wavefrontLightsTemporal', 'wavefrontPeelTemporal', 'cameraFog', 'frontComposition', 'frontCompositionTemporal', 'sharcXrEye')),
+    'pathtrace': ('trace', 'vulkan1.2', ('vert', 'frag', 'comp', 'temporal', 'transparency', 'temporalTransparency', 'frontGuides', 'psr', 'regirPresample', 'volumeUpdate', 'orcaSparse', 'sharcOrcaSparse', 'singleTransparency', 'singleTemporalTransparency', 'sharcSingleTransparency', 'sharcSingleTemporalTransparency', 'confidence', 'gbufferVert', 'gbufferFrag', 'depthFrag', 'portalFrag', 'solidFrag', 'prepassFrag', 'testedFrag', 'sharcUpdate', 'sharcResolve', 'sharcQuery', 'sharcTransparency', 'sharcTemporal', 'sharcTemporalTransparency', 'sharcConfidence', 'sigmaTemporal', 'sharcSigmaTemporal', 'localTemporal', 'localSigmaTemporal', 'sharcLocalTemporal', 'sharcLocalSigmaTemporal', 'splitLocalTemporal', 'splitLocalSigmaTemporal', 'sharcSplitLocalTemporal', 'sharcSplitLocalSigmaTemporal', 'splitLocalDirect', 'splitRestirInitial', 'splitRestirSpatial', 'indirectTemporal', 'sharcIndirectTemporal', 'vertexAssemble', 'vertexSkin', 'vertexWound', 'sparseCompact', 'sparseArgs', 'sheetTiles', 'plainComposition', 'plainCompositionTemporal', 'indirect', 'sharcIndirect', 'sheetLighting', 'sheetLightingTemporal', 'sharcSheetLighting', 'sharcSheetLightingTemporal', 'wavefrontStartTemporal', 'wavefrontTraceTemporal', 'wavefrontShadeTemporal', 'wavefrontFinishTemporal', 'sharcWavefrontStartTemporal', 'sharcWavefrontTraceTemporal', 'sharcWavefrontShadeTemporal', 'sharcWavefrontFinishTemporal', 'wavefrontTailTemporal', 'sharcWavefrontTailTemporal', 'wavefrontArgs', 'wavefrontShadowTemporal', 'sharcWavefrontShadowTemporal', 'wavefrontShadeDeferTemporal', 'sharcWavefrontShadeDeferTemporal', 'wavefrontSkyTemporal', 'sharcWavefrontSkyTemporal', 'wavefrontShadePlainTemporal', 'sharcWavefrontShadePlainTemporal', 'wavefrontShadeDeferPlainTemporal', 'sharcWavefrontShadeDeferPlainTemporal', 'wavefrontLightsTemporal', 'wavefrontPeelTemporal', 'cameraFog', 'frontComposition', 'frontCompositionTemporal', 'sharcXrEye')),
     'denoise': ('denoise', 'vulkan1.2', ('comp', 'sigma', 'local', 'localSigma', 'splitLocal', 'splitLocalSigma')),
     'particles': ('particles', 'vulkan1.1', ('simulate', 'spawn', 'args', 'vert', 'frag', 'light', 'spawnTraced')),
 }
@@ -160,6 +160,9 @@ def defines_for(backend, stage, stages):
     if stage.endswith('Cube') and stage[:-4] in CUBE_VARIANTS.get(backend, ()):
         defines, source = defines_for(backend, stage[:-4], stages)
         return defines + ['-DNATIVE_PROBE_CUBE=1'], source
+    if backend == 'pathtrace' and stage in SOFTWARE_STAGES:
+        defines, source = defines_for(backend, SOFTWARE_STAGES[stage], stages)
+        return defines + ['-DSOFTWARE_RAY_QUERY=1'], source
     directory = shader_directory(backend)
     if backend in ('shadow_test', 'cluster_test', 'sun_depth_test', 'probe_batch_test'):
         return [], directory / 'query.comp'
@@ -336,11 +339,14 @@ def defines_for(backend, stage, stages):
     if backend == 'postfx':
         source = directory / 'postfx.comp'
         defines += ['-DPOST_PASS=' + str(stages.index(stage))]
-    if stage in ('gbufferVert', 'gbufferFrag', 'depthFrag', 'portalFrag'):
+    if stage in ('gbufferVert', 'gbufferFrag', 'depthFrag', 'portalFrag', 'solidFrag', 'prepassFrag', 'testedFrag'):
         source = directory / ('gbuffer.vert' if stage == 'gbufferVert' else 'gbuffer.frag')
         if stage == 'depthFrag': defines += ['-DSTABLE_DEPTH=1']
         # A backdrop portal's fragments (remixapi_InstanceInfoBackdropEXT).
         if stage == 'portalFrag': defines += ['-DBACKDROP_PORTAL=1']
+        # The G-buffer's early depth test (recordPrimary): surfaces that never
+        # discard, and the depth pre-pass and shading of those that may.
+        if stage in ('solidFrag', 'prepassFrag', 'testedFrag'): defines += ['-D' + stage[:-4].upper() + '=1']
     if stage.startswith('halo'):
         # Halo outlines: the raster fragment shader as a silhouette mask, and
         # the fullscreen blur and composite passes.
@@ -370,6 +376,9 @@ def defines_for(backend, stage, stages):
     if backend == 'upscale' and stage in ('hostEdgeMask', 'hostEdge'):
         # Host pass edge smoothing (runtime/host_passes.cpp), with the fullscreen triangle.
         source = directory / {'hostEdgeMask': 'host_edge_mask.frag', 'hostEdge': 'host_edge.frag'}[stage]
+    if backend == 'upscale' and stage == 'lighting':
+        # Lighting traced below the geometry's resolution (upscale/renderer.cpp).
+        source = directory / 'lighting_upsample.comp'
     if backend == 'upscale' and stage == 'xrEye':
         # OpenXR eye resolve from the traced center view (runtime/xr_resolve.cpp).
         source = directory / 'xr_eye.frag'
@@ -388,6 +397,22 @@ def defines_for(backend, stage, stages):
     if stage == 'vertexSkin': source = directory / 'vertex-skin.comp'
     if stage == 'vertexWound': source = directory / 'vertex-wound.comp'
     return defines, source
+
+
+# Devices without ray queries trace the same path tracer stages over CPU-built
+# structures (pathtrace/shaders/software_ray_query.glsl): a "software" twin of
+# every stage built from pathtrace.comp, which trace::shader() selects.
+SOFTWARE_STAGES = {}
+
+
+def _software_stages():
+    namespace, target, stages = BACKENDS['pathtrace']
+    traced = [stage for stage in stages if defines_for('pathtrace', stage, stages)[1].name == 'pathtrace.comp']
+    SOFTWARE_STAGES.update({'software' + stage[0].upper() + stage[1:]: stage for stage in traced})
+    BACKENDS['pathtrace'] = namespace, target, stages + tuple(SOFTWARE_STAGES)
+
+
+_software_stages()
 
 
 def depfile_inputs(text):
@@ -454,12 +479,21 @@ def compile_stage(backend, stage, temporary, cache, identity, statistics, pool):
     _, environment, stages = BACKENDS[backend]
     environment = STAGE_ENVIRONMENTS.get((backend, stage), environment)
     defines, source = defines_for(backend, stage, stages)
+    # -Dpathtrace_hardware_shaders=false: the ray-query stages as empty stubs,
+    # for builds only run on devices without ray queries (each costs minutes
+    # and gigabytes of spirv-opt).
+    if os.environ.get('REMIX_PATHTRACE_HARDWARE_SHADERS') == '0' and backend == 'pathtrace' \
+            and stage in SOFTWARE_STAGES.values():
+        defines = defines + ['-DSOFTWARE_RAY_QUERY=1', '-DHARDWARE_STAGE_STUB=1']
     binary = Path(temporary) / (backend + '-' + stage + '.spv')
     started = time.monotonic()
     peak = glslang(['--target-env', environment, *defines, '-I' + str(ROOT/'third_party/nrd/Shaders'),
                     '-I' + str(ROOT/'third_party/sharc/include'), str(source)], binary)
     optimization = None
-    if OPTIMIZE and (backend in OPTIMIZED or backend in INLINED or (backend, stage) in INLINED_STAGES):
+    # The software twins are not optimized: with the traversal inlined at each
+    # of the megakernel's query sites, spirv-opt -O runs out of IDs and memory.
+    software = backend == 'pathtrace' and stage in SOFTWARE_STAGES
+    if OPTIMIZE and not software and (backend in OPTIMIZED or backend in INLINED or (backend, stage) in INLINED_STAGES):
         optimization = ['-O']
         if backend == 'pathtrace':
             # Inlining combined material paths can exhaust temporary IDs even

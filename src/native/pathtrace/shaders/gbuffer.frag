@@ -11,6 +11,9 @@ layout(push_constant) uniform Draw {
   uint surfaceIndex;
   uint stableDepth;
   vec4 reverseDepth;
+  // The pass at the geometry's size (rtx.native.pathtrace.lightingScale;
+  // x > 0): its texture footprint's scale and its size, for the frame's.
+  vec4 geometry;
 } draw;
 layout(location=0) in vec3 interpolatedPosition;
 layout(location=1) flat in vec3 normal;
@@ -29,6 +32,12 @@ layout(location=13) flat in vec3 cornerNormal1;
 layout(location=14) flat in vec3 cornerNormal2;
 layout(location=15) in vec4 woundW;
 layout(location=16) in vec3 woundH;
+// The G-buffer's variants (recordPrimary): SOLID shades surfaces that discard
+// nowhere, PREPASS writes the depth of those that may, TESTED then shades them
+// where that depth is theirs. SOLID and TESTED test depth before they run.
+#if defined(SOLID)||defined(TESTED)
+layout(early_fragment_tests) in;
+#endif
 #ifdef STABLE_DEPTH
 layout(location=0) out float outDepth;
 #else
@@ -78,7 +87,7 @@ void main() {
 #ifdef STABLE_DEPTH
     vec2 screen=gl_FragCoord.xy/vec2(textureSize(textures[nonuniformEXT(frame.cutConfig.x-1u)],0));
 #else
-    vec2 screen=(gl_FragCoord.xy+draw.jitter)/vec2(frame.target.xy);
+    vec2 screen=(gl_FragCoord.xy+draw.jitter)/(draw.geometry.x>0?draw.geometry.yz:vec2(frame.target.xy));
 #endif
     if(cutSurface(s.state.w,cutCoverage(screen)))discard;
   }
@@ -94,7 +103,10 @@ void main() {
   if(dot(normal,direction)<=0)discard;
   return;
 #endif
+#ifndef SOLID
+  // (SOLID: gbuffer.vert did not send a back face here.)
   if((s.state.w&4)==0&&dot(normal,direction)<=0)discard;
+#endif
   // A wound cut (remixapi_InstanceInfoWoundCutEXT): a half missing at any
   // vertex interpolates above zero there.
   woundTerm=0;
@@ -110,8 +122,9 @@ void main() {
     if(cameraCulled(s.state.w,dot(normal,direction)>0,nearPoint.xyz/nearPoint.w,direction/distance,distance))discard;
   }
   // Footprint per output pixel (visibilityProbe.z: render/output size).
-  uvGradX=dFdx(uv)*frame.visibilityProbe.z;
-  uvGradY=dFdy(uv)*frame.visibilityProbe.z;
+  float footprint=draw.geometry.x>0?draw.geometry.x:frame.visibilityProbe.z;
+  uvGradX=dFdx(uv)*footprint;
+  uvGradY=dFdy(uv)*footprint;
 #ifdef STABLE_DEPTH
   // Blended sheets do not occlude raster particles or coplanar feedback.
   if((s.state.w&2)!=0)discard;
@@ -127,6 +140,11 @@ void main() {
   vec3 emission,self;
   vec4 albedo=materialSurface(s,uv,color,true,emission,self);
   if(!visibleAlpha(s,albedo.a))discard;
+#ifdef PREPASS
+  // Depth alone: every discard above is the shading pass's own.
+  outPosition=outNormal=outAlbedo=outPrevious=outEmission=outPbr=vec4(0);
+  return;
+#endif
   // An additive layer: zero coverage and its emission (scene.glsl additiveHit).
   // A coverage layer keeps at least one step of the 8-bit albedo's alpha, so
   // that zero read back means additive alone (pathtrace.comp additiveLayer).

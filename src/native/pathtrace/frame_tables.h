@@ -368,6 +368,14 @@ namespace remix::trace {
     bool viewModel = false;      // drawn after the scene, in front of it (recordPrimary)
     bool reflectionOnly = false; // not in the G-buffer (Draw::reflectionOnly)
     uint8_t backdrop = 0;        // remixapi_InstanceInfoBackdropEXT role (recordPrimary)
+    // Object-space bounds of the instance's geometry, for the G-buffer's
+    // frustum culling; `bounded` is false for geometry that deforms.
+    bool bounded = false;
+    float low[3] = {}, high[3] = {};
+    // gbuffer.frag discards none of its fragments (no alpha test or blending,
+    // CUT group, wound, camera culling or backdrop role; back faces are
+    // gbuffer.vert's): the G-buffer tests their depth before shading them.
+    bool solid = false;
   };
   // Per-material surface fields; the texture slots are frame indices.
   struct MaterialSlots {
@@ -1233,8 +1241,16 @@ namespace remix::trace {
           write(staticCursor, value.material, sizeof(value.material));
           write(staticCursor, &entry.sheet, sizeof(entry.sheet));
         }
-        *primaryOut++ = {model,     uint32_t(next), uint32_t(surface.surface->indices.size()),
-                         b.enabled, draw.viewModel, draw.reflectionOnly, draw.backdrop};
+        *primaryOut = {model,     uint32_t(next), uint32_t(surface.surface->indices.size()),
+                       b.enabled, draw.viewModel, draw.reflectionOnly, draw.backdrop};
+        primaryOut->solid = value.state[1] == 7 && !b.enabled && !surface.cutGroup && !value.textureState[1] &&
+                            !(surface.cameraCull & 3u) && !(draw.backdrop & 3u);
+        if (!geometry.deform) {
+          primaryOut->bounded = true;
+          std::copy_n(geometry.buildLow.begin(), 3, primaryOut->low);
+          std::copy_n(geometry.buildHigh.begin(), 3, primaryOut->high);
+        }
+        ++primaryOut;
         do {
           const auto &group = geometry.groups.at(groupIndex++);
           value.triangleMap = group.triangleMap ? geometry.input->address + group.triangleMap : 0;

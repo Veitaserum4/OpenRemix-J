@@ -17,14 +17,20 @@ namespace remix {
       primaryFramebuffer[i] = VK_NULL_HANDLE;
       primaryPass[i] = VK_NULL_HANDLE;
     }
-    if (primaryPipeline[2]) {
-      pipeline::destroyPipeline(device, primaryPipeline[2], nullptr);
-      primaryPipeline[2] = VK_NULL_HANDLE;
-    }
+    for (unsigned i = 2; i < 6; ++i)
+      if (primaryPipeline[i]) {
+        pipeline::destroyPipeline(device, primaryPipeline[i], nullptr);
+        primaryPipeline[i] = VK_NULL_HANDLE;
+      }
     if (primaryLayout)
       pipeline::destroyPipelineLayout(device, primaryLayout, nullptr);
     primaryLayout = VK_NULL_HANDLE;
     for (auto &target : primary)
+      target.reset();
+    if (geometryFramebuffer)
+      vkDestroyFramebuffer(device, geometryFramebuffer, nullptr);
+    geometryFramebuffer = VK_NULL_HANDLE;
+    for (auto &target : geometry)
       target.reset();
     primaryInitialized = false;
   }
@@ -117,6 +123,23 @@ namespace remix {
                                  .height = size.height,
                                  .layers = 1};
       check(vkCreateFramebuffer(device, &fb, nullptr, &primaryFramebuffer[pass]));
+      if (!pass && geometryExtent.width) {
+        // The same attachments at the geometry's size (TraceOptions::lightingScale).
+        for (unsigned i = 0; i < 6; ++i) {
+          geometry[i] = image(true, formats[i >= 4 ? i + 1 : i], geometryExtent);
+          views[i] = geometry[i]->view;
+        }
+        fb.width = geometryExtent.width;
+        fb.height = geometryExtent.height;
+        check(vkCreateFramebuffer(device, &fb, nullptr, &geometryFramebuffer));
+        geometryPick = true;
+        for (unsigned i = 0; i < 6; ++i) {
+          VkFormatProperties properties{};
+          vkGetPhysicalDeviceFormatProperties(physical, formats[i >= 4 ? i + 1 : i], &properties);
+          constexpr VkFormatFeatureFlags blit = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
+          geometryPick &= (properties.optimalTilingFeatures & blit) == blit;
+        }
+      }
 
       VkShaderModule modules[2] = {};
       const trace::ShaderCode code[] = {trace::shader(trace::Stage::gbufferVert),
@@ -178,10 +201,34 @@ namespace remix {
                                               .renderPass = primaryPass[pass]};
         check(pipeline::createGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipeline, nullptr, &primaryPipeline[pass]));
         if (!pass) {
-          // Backdrop portals: the same pipeline with their fragment shader,
-          // writing depth only.
+          // The G-buffer with depth tested before shading (recordPrimary):
+          // surfaces that discard nowhere; then, for those that may, their
+          // depth alone and their shading where that depth is theirs.
+          auto variant = [&](trace::Stage stage, unsigned index) {
+            const trace::ShaderCode fragment = trace::shader(stage);
+            VkShaderModuleCreateInfo info{.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                                          .codeSize = fragment.bytes,
+                                          .pCode = fragment.code};
+            VkShaderModule module = VK_NULL_HANDLE;
+            check(pipeline::createShaderModule(device, &info, nullptr, &module));
+            stages[1].module = module;
+            const auto result = pipeline::createGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipeline, nullptr,
+                                                                  &primaryPipeline[index]);
+            pipeline::destroyShaderModule(device, module, nullptr);
+            stages[1].module = modules[1];
+            check(result);
+          };
+          variant(trace::Stage::solidFrag, 3);
+          depthState.depthWriteEnable = VK_FALSE;
+          depthState.depthCompareOp = VK_COMPARE_OP_EQUAL;
+          variant(trace::Stage::testedFrag, 5);
+          depthState.depthWriteEnable = VK_TRUE;
+          depthState.depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL;
           for (auto &attachment : blend)
             attachment.colorWriteMask = 0;
+          variant(trace::Stage::prepassFrag, 4);
+          // Backdrop portals: the same pipeline with their fragment shader,
+          // writing depth only.
           const trace::ShaderCode portal = trace::shader(trace::Stage::portalFrag);
           VkShaderModuleCreateInfo info{
               .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = portal.bytes, .pCode = portal.code};
@@ -232,12 +279,31 @@ namespace remix {
       if (!upscaler)
         return;
     }
-    for (unsigned pass = rasterPrimary ? 0 : 1; pass < 2; ++pass) {
-      const VkExtent2D size = pass ? displayExtent : extent;
+    // The G-buffer, the same at the geometry's size (TraceOptions::lightingScale),
+    // then the stable depth, which leaves the display's depth buffer.
+    for (unsigned step = 0; step < 3; ++step) {
+      const bool geometryPass = step == 1;
+      const unsigned pass = step == 2 ? 1 : 0;
+      if (!rasterPrimary && !pass)
+        continue;
+      if (geometryPass && !geometryFramebuffer)
+        continue;
+      // Lit below the geometry's resolution: the lighting's G-buffer is taken
+      // from the geometry's below instead of rasterized (lightingScaleDebug 5
+      // rasterizes it).
+      const bool picked = geometryFramebuffer && geometryPick && pickPrimary;
+      if (step == 0 && picked)
+        continue;
+      const VkExtent2D size = pass ? displayExtent : geometryPass ? geometryExtent : extent;
       const unsigned colors = pass ? 1 : 6;
       // Pass 1 rasterizes the opaque draws again at output resolution for the
       // compositor's stable depth.
-      gpu::GpuScope scope(command, pass ? "Stable depth (raster, output res)" : "Primary G-buffer (raster)", size);
+      gpu::GpuScope scope(command,
+                          pass           ? "Stable depth (raster, output res)"
+                          : geometryPass ? "Geometry G-buffer (raster, above the lighting's res)"
+                                         : "Primary G-buffer (raster)",
+                          size);
+      const auto framebuffer = geometryPass ? geometryFramebuffer : primaryFramebuffer[pass];
       VkClearValue clear[7] = {};
       if (pass)
         clear[0].color.float32[0] = 1;
@@ -246,7 +312,7 @@ namespace remix {
       clear[colors].depthStencil.depth = 0;
       VkRenderPassBeginInfo begin{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
                                   .renderPass = primaryPass[pass],
-                                  .framebuffer = primaryFramebuffer[pass],
+                                  .framebuffer = framebuffer,
                                   .renderArea = {{0, 0}, size},
                                   .clearValueCount = colors + 1,
                                   .pClearValues = clear};
@@ -268,6 +334,45 @@ namespace remix {
       bool backdrops = false;
       for (size_t i = 0, all = primaryCount(); i < all && !backdrops; ++i)
         backdrops = primaryDraw(i).backdrop != 0;
+      // Frustum culling (REMIX_PRIMARY_FRUSTUM_CULL=0 turns it off), as the
+      // raster backend's: a draw whose instance lies outside the view is not
+      // recorded. Conservative: the geometry's object-space box against the
+      // four side planes, with a margin for the jitter, and the eye plane.
+      // Not for view models and backdrops (drawn with their own projection or
+      // depth range) nor geometry that deforms (its box is the last build's).
+      static const bool cullEnabled = [] {
+        const char *value = std::getenv("REMIX_PRIMARY_FRUSTUM_CULL");
+        return !value || value[0] != '0';
+      }();
+      const auto &view = pendingCamera;
+      const auto outsideView = [&](const PrimaryDraw &draw) {
+        if (!cullEnabled || !draw.bounded || draw.viewModel || draw.backdrop)
+          return false;
+        const auto &model = draw.model;
+        float m[16];
+        for (int column = 0; column < 4; ++column)
+          for (int row = 0; row < 4; ++row)
+            m[column * 4 + row] = view[row] * model[column * 4] + view[4 + row] * model[column * 4 + 1] +
+                                  view[8 + row] * model[column * 4 + 2] + view[12 + row] * model[column * 4 + 3];
+        uint32_t outside = 31;
+        for (int corner = 0; corner < 8 && outside; ++corner) {
+          const float p[3] = {corner & 1 ? draw.high[0] : draw.low[0], corner & 2 ? draw.high[1] : draw.low[1],
+                              corner & 4 ? draw.high[2] : draw.low[2]};
+          const float x = m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12];
+          const float y = m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13];
+          const float w = m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15];
+          if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(w))
+            return false;
+          const float edge = w + .02f * std::abs(w);
+          outside &= uint32_t(x < -edge) | uint32_t(x > edge) << 1 | uint32_t(y < -edge) << 2 | uint32_t(y > edge) << 3 |
+                     uint32_t(w <= 0) << 4;
+        }
+        return outside != 0;
+      };
+      static const bool earlyDepth = [] {
+        const char *value = std::getenv("REMIX_PRIMARY_EARLY_DEPTH");
+        return !value || value[0] != '0';
+      }();
       auto record = [&](VkCommandBuffer target, size_t first, size_t last, bool viewModels = false, unsigned phase = 0) {
         VkViewport ranged = viewport;
         if (backdrops && !pass && !viewModels) {
@@ -276,7 +381,12 @@ namespace remix {
         }
         vkCmdSetViewport(target, 0, 1, &ranged);
         vkCmdSetScissor(target, 0, 1, &scissor);
-        vkCmdBindPipeline(target, VK_PIPELINE_BIND_POINT_GRAPHICS, primaryPipeline[phase == 1 ? 2 : pass]);
+        // The G-buffer tests depth before it shades (REMIX_PRIMARY_EARLY_DEPTH=0:
+        // after, as its one pipeline does, which shades every fragment drawn).
+        // Surfaces that may discard first leave their depth (stage 1); then
+        // every draw in its order (stage 2), those at equal depth without
+        // writing it: what is last among coplanar draws stays last.
+        const bool early = earlyDepth && !pass && phase != 1;
         vkCmdBindDescriptorSets(target, VK_PIPELINE_BIND_POINT_GRAPHICS, primaryLayout, 0, 1, &set, 0, nullptr);
         if (viewModels) {
           const VkClearAttachment depth{
@@ -284,23 +394,41 @@ namespace remix {
           const VkClearRect rect{scissor, 0, 1};
           vkCmdClearAttachments(target, 1, &depth, 1, &rect);
         }
+        for (unsigned stage = early ? 1 : 0; stage < (early ? 3u : 1u); ++stage) {
+        VkPipeline bound = VK_NULL_HANDLE;
         for (size_t i = first; i < last; ++i) {
           const auto &draw = primaryDraw(i);
           if ((pass && draw.blended) || draw.viewModel != viewModels || draw.reflectionOnly)
             continue;
+          const bool solid = draw.solid;
+          if (stage == 1 && solid)
+            continue;
+          const VkPipeline wanted =
+              primaryPipeline[stage == 1 ? 4 : stage == 2 ? (solid ? 3 : 5) : phase == 1 ? 2 : pass];
+          if (wanted != bound)
+            vkCmdBindPipeline(target, VK_PIPELINE_BIND_POINT_GRAPHICS, bound = wanted);
           if (pass ? draw.backdrop >= 2
                    : backdrops && !viewModels &&
                          (phase == 0 ? draw.backdrop != 0 : phase == 1 ? draw.backdrop != 3 : draw.backdrop != 1 && draw.backdrop != 2))
             continue;
+          if (outsideView(draw))
+            continue;
           // (Bit 2: the depth range is a part of the whole; see gbuffer.frag worldDepth.)
+          const float *jitter = geometryPass ? geometryJitter : temporalFrame.jitter;
           PrimaryPush push{draw.model,
-                           {pass ? 0.f : temporalFrame.jitter[0], pass ? 0.f : temporalFrame.jitter[1]},
+                           {pass ? 0.f : jitter[0], pass ? 0.f : jitter[1]},
                            draw.surfaceIndex,
                            pass | uint32_t(draw.viewModel) << 1 | (backdrops && !pass && !viewModels ? 4u : 0u),
                            primaryReverseDepth};
+          if (geometryPass)
+            push.geometry = {displayExtent.height && size.height < displayExtent.height
+                                 ? float(size.height) / float(displayExtent.height)
+                                 : 1.f,
+                             float(size.width), float(size.height), 0.f};
           vkCmdPushConstants(target, primaryLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                              sizeof(push), &push);
           vkCmdDraw(target, draw.count, 1, 0, 0);
+        }
         }
       };
       // The same commands in the same order; thousands of draws are split
@@ -309,7 +437,9 @@ namespace remix {
       bool viewModels = false;
       for (size_t i = 0; i < count && !viewModels; ++i)
         viewModels = primaryDraw(i).viewModel;
-      const size_t tasks = workers && count >= 4096 ? std::min<size_t>(workers->threads(), (count + 2047) / 2048) : 0;
+      // (The geometry pass is recorded inline: the secondary buffers are the two passes'.)
+      const size_t tasks =
+          !geometryPass && workers && count >= 4096 ? std::min<size_t>(workers->threads(), (count + 2047) / 2048) : 0;
       vkCmdBeginRenderPass(command, &begin,
                            tasks ? VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS : VK_SUBPASS_CONTENTS_INLINE);
       if (tasks) {
@@ -408,6 +538,50 @@ namespace remix {
           record(command, 0, count, true);
       }
       vkCmdEndRenderPass(command);
+      if (geometryPass && picked) {
+        // Each of the lighting's pixels is the geometry pixel at its centre:
+        // with the lighting's jitter the geometry's (rendering.cpp), the point
+        // it samples to within half a geometry pixel.
+        gpu::GpuScope pickScope(command, "Lighting G-buffer (from the geometry's)", extent);
+        VkImageMemoryBarrier barriers[12] = {};
+        for (unsigned i = 0; i < 6; ++i) {
+          barriers[i] = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                         .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                         .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+                         .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+                         .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                         .image = geometry[i]->handle,
+                         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+          barriers[6 + i] = barriers[i];
+          barriers[6 + i].srcAccessMask = 0;
+          barriers[6 + i].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+          barriers[6 + i].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+          barriers[6 + i].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+          barriers[6 + i].image = primary[i >= 4 ? i + 1 : i]->handle;
+        }
+        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
+                             0, nullptr, 12, barriers);
+        for (unsigned i = 0; i < 6; ++i) {
+          const VkImageBlit region{.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                   .srcOffsets = {{0, 0, 0},
+                                                  {int32_t(geometryExtent.width), int32_t(geometryExtent.height), 1}},
+                                   .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                   .dstOffsets = {{0, 0, 0}, {int32_t(extent.width), int32_t(extent.height), 1}}};
+          vkCmdBlitImage(command, geometry[i]->handle, VK_IMAGE_LAYOUT_GENERAL, primary[i >= 4 ? i + 1 : i]->handle,
+                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, VK_FILTER_NEAREST);
+        }
+        for (unsigned i = 0; i < 6; ++i) {
+          barriers[i] = barriers[6 + i];
+          barriers[i].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+          barriers[i].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+          barriers[i].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+          barriers[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        }
+        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr,
+                             0, nullptr, 6, barriers);
+      }
     }
     primaryInitialized = true;
   }

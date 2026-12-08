@@ -87,6 +87,7 @@ if not metal_backend
   subdir('third_party/openxr')
 endif
 subdir('third_party/xz-embedded')
+subdir('third_party/libdeflate-gdeflate')
 subdir('third_party/jxrlib')
 if metal_backend
   subdir('third_party/spirv-cross')
@@ -117,6 +118,7 @@ install_data('LICENSE', 'ThirdPartyLicenses.txt', install_dir : get_option('data
 install_data('third_party/image/LICENSES.txt', rename : 'ImageDecoders.txt',
   install_dir : get_option('datadir') / 'remix/licenses')
 install_data('third_party/inter/LICENSE.txt', rename : 'Inter.txt', install_dir : get_option('datadir') / 'remix/licenses')
+install_data('third_party/tinybvh/LICENSE', rename : 'TinyBVH.txt', install_dir : get_option('datadir') / 'remix/licenses')
 
 install_data('src/native/scene/OpenUSD-LICENSE.txt', install_dir : get_option('datadir') / 'remix/licenses')
 install_data('src/native/forward/shaders/SBOX-LICENSE.txt', rename : 'sbox-SSR.txt',

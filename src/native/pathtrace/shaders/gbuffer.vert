@@ -12,7 +12,12 @@ layout(push_constant) uniform Draw {
   uint surfaceIndex;
   uint stableDepth;
   vec4 reverseDepth;
+  // The pass at the geometry's size (rtx.native.pathtrace.lightingScale;
+  // x > 0): its texture footprint's scale and its size, for the frame's.
+  vec4 geometry;
 } draw;
+// The depth pre-pass and the pass that shades at equal depth (recordPrimary).
+invariant gl_Position;
 layout(location=0) out vec3 position;
 layout(location=1) flat out vec3 normal;
 layout(location=2) out vec2 uv;
@@ -45,6 +50,33 @@ void main() {
   vec3 c=s.vertices.v[s.indices.i[triangle+2]].position.xyz;
   // Match ray-hit geometric normals, including mirrored and skinned triangles.
   normal=cross(mat3(draw.model)*(b-a),mat3(draw.model)*(c-a));
+  // A single-sided triangle seen from behind is not rasterized: gbuffer.frag's
+  // test at each pixel (the same for all of them: they are on its plane), made
+  // here once against the camera's position. All three vertices decide alike,
+  // and the triangle lies at one point. The G-buffer's SOLID fragments rely on
+  // this alone. The position is where the inverse camera takes clip space's
+  // x = y = w = 0; it is not taken through a corner's projection, which loses
+  // the sign for large triangles whose corner lies just in front of the eye
+  // and far off screen (floors running under the camera vanished). A camera
+  // without a finite position (orthographic) looks along its axis instead.
+  if((s.state.w&4u)==0u) {
+    vec3 a0=(draw.model*vec4(a,1)).xyz;
+    vec4 eye=frame.inverseCamera*vec4(0,0,1,0);
+    vec3 view;
+    if(abs(eye.w)>1e-20)view=a0-eye.xyz/eye.w;
+    else {
+      vec4 near=frame.inverseCamera*vec4(0,0,0,1),far=frame.inverseCamera*vec4(0,0,1,1);
+      view=far.xyz/far.w-near.xyz/near.w;
+    }
+    if(dot(normal,view)<=0) {
+      // (Every output the fragment stage declares, for the compiler.)
+      position=previousPosition=tangent=bitangent=authoredNormal=vec3(0);
+      corner0=corner1=corner2=cornerNormal0=cornerNormal1=cornerNormal2=woundH=vec3(0);
+      uv=vec2(0);color=woundW=vec4(0);triangleIdentity=0;
+      gl_Position=vec4(0,0,-1,1);
+      return;
+    }
+  }
   mat3 normalMatrix=transpose(inverse(mat3(draw.model)));
   authoredNormal=normalMatrix*vertexNormal(v);
   corner0=(draw.model*vec4(a,1)).xyz;corner1=(draw.model*vec4(b,1)).xyz;corner2=(draw.model*vec4(c,1)).xyz;
@@ -73,5 +105,5 @@ void main() {
   // the scene: ordered by its own depth only (reverse, 1e-3/w: nearer is
   // larger), and seen nearer than the world camera's near plane.
   if((draw.stableDepth&2u)!=0u)gl_Position.z=1e-3;
-  gl_Position.xy-=2*draw.jitter/vec2(frame.target.xy)*gl_Position.w;
+  gl_Position.xy-=2*draw.jitter/(draw.geometry.x>0?draw.geometry.yz:vec2(frame.target.xy))*gl_Position.w;
 }

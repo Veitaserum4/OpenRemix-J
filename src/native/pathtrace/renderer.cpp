@@ -263,7 +263,7 @@ namespace remix {
                               .samples = VK_SAMPLE_COUNT_1_BIT,
                               .tiling = VK_IMAGE_TILING_OPTIMAL,
                               .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
-                                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                                        (colorAttachment ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0u),
                               .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
     check(vkCreateImage(device, &info, nullptr, &out->handle));
@@ -554,9 +554,12 @@ namespace remix {
   PathTracer::~PathTracer() = default;
 
   void PathTracer::initialize(VkPhysicalDevice physical, VkDevice device, uint32_t queueFamily, bool preparing,
-                              bool rasterPrimary, std::shared_ptr<postfx::State> exposureState, bool opacityMicromaps) {
+                              bool rasterPrimary, std::shared_ptr<postfx::State> exposureState, bool opacityMicromaps,
+                              bool softwareRayQuery) {
     m_gpu = std::make_unique<Gpu>();
     auto &g = *m_gpu;
+    g.software = softwareRayQuery;
+    trace::setSoftwareRayQuery(softwareRayQuery);
     g.physical = physical;
     g.device = device;
     g.querySharcSupport();
@@ -579,22 +582,26 @@ namespace remix {
     // within the frame that proves their partitions (deterministic tests).
     g.opacityCache.setAsyncMicromaps(std::getenv("REMIX_SYNC_MICROMAPS") == nullptr);
     VkPhysicalDeviceProperties2 properties = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
-                                              .pNext = &g.asProperties};
+                                              .pNext = g.software ? nullptr : &g.asProperties};
     vkGetPhysicalDeviceProperties2(physical, &properties);
 #define LOAD(member, name)                                                                                   \
   g.member = reinterpret_cast<PFN_##name>(vkGetDeviceProcAddr(device, #name));                               \
   if (!g.member)                                                                                             \
   throw VK_ERROR_EXTENSION_NOT_PRESENT
-    LOAD(createAs, vkCreateAccelerationStructureKHR);
-    LOAD(destroyAs, vkDestroyAccelerationStructureKHR);
-    LOAD(getAsAddress, vkGetAccelerationStructureDeviceAddressKHR);
+    if (!g.software) {
+      LOAD(createAs, vkCreateAccelerationStructureKHR);
+      LOAD(destroyAs, vkDestroyAccelerationStructureKHR);
+      LOAD(getAsAddress, vkGetAccelerationStructureDeviceAddressKHR);
+    }
     // Resolve 1.2 entry points only when tracing is selected, so loading the
     // raster runtime still works with a Vulkan 1.1 loader.
     LOAD(getBufferAddress, vkGetBufferDeviceAddress);
-    LOAD(buildSizes, vkGetAccelerationStructureBuildSizesKHR);
-    LOAD(buildAs, vkCmdBuildAccelerationStructuresKHR);
-    LOAD(copyAs, vkCmdCopyAccelerationStructureKHR);
-    LOAD(writeAsProperties, vkCmdWriteAccelerationStructuresPropertiesKHR);
+    if (!g.software) {
+      LOAD(buildSizes, vkGetAccelerationStructureBuildSizesKHR);
+      LOAD(buildAs, vkCmdBuildAccelerationStructuresKHR);
+      LOAD(copyAs, vkCmdCopyAccelerationStructureKHR);
+      LOAD(writeAsProperties, vkCmdWriteAccelerationStructuresPropertiesKHR);
+    }
     if (opacityMicromaps) {
       LOAD(createMicromap, vkCreateMicromapEXT);
       LOAD(destroyMicromap, vkDestroyMicromapEXT);
@@ -617,20 +624,22 @@ namespace remix {
                          ((i == 2 || i == 3) ? VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT
                           : (i == 4 || i == 5 || i == 6) ? VK_SHADER_STAGE_FRAGMENT_BIT
                                                          : 0u)};
-      bindings[i].descriptorType = i < 2    ? VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR
-                                   : i == 2 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
-                                   : i == 3 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
-                                   : i != 6 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
-                                            : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+      bindings[i].descriptorType =
+          i < 2    ? (g.software ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR)
+          : i == 2 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+          : i == 3 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+          : i != 6 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                   : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     }
     VkDescriptorSetLayoutCreateInfo setLayout = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 17, .pBindings = bindings};
     check(pipeline::createDescriptorSetLayout(device, &setLayout, nullptr, &g.setLayout));
-    VkDescriptorPoolSize poolSizes[] = {{VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 2},
-                                        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1},
-                                        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
-                                        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 12},
-                                        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, textureLimit}};
+    VkDescriptorPoolSize poolSizes[] = {
+        {g.software ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 2},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1},
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 12},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, textureLimit}};
     for (auto &size : poolSizes)
       size.descriptorCount *= gpuFrameCount;
     VkDescriptorPoolCreateInfo pool = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
@@ -706,6 +715,7 @@ namespace remix {
       check(vkDeviceWaitIdle(device));
     destroyTarget();
     extent = displayExtent;
+    geometryExtent = {};
     for (auto backend = selectBackend(); backend != upscale::Backend::Native; backend = selectBackend()) {
       try {
         const bool dlss = backend == upscale::Backend::DlssSr || backend == upscale::Backend::DlssRr;
@@ -728,8 +738,17 @@ namespace remix {
         extent = dlss                                ? ngx->renderSize(displayExtent, fsrQuality, backend == upscale::Backend::DlssRr)
                  : backend == upscale::Backend::Xess ? upscale::xessRenderSize(displayExtent, fsrQuality)
                                                      : upscale::renderSize(displayExtent, fsrQuality);
+        // Lighting below the geometry's resolution: the upscaler's render
+        // size is the geometry's, and the tracer's a fraction of it.
+        geometryExtent = {};
+        const uint32_t scale = std::clamp(lightingScaleRequested, 1u, 4u);
+        if (scale > 1 && preparedRasterPrimary && backend != upscale::Backend::DlssRr) {
+          geometryExtent = extent;
+          extent = {std::max((extent.width + scale - 1) / scale, 1u), std::max((extent.height + scale - 1) / scale, 1u)};
+        }
         auto next = std::make_unique<upscale::Renderer>();
-        next->initialize(physical, device, queueFamily, extent, displayExtent, backend, ngx, fsrQuality, rrPreset);
+        next->initialize(physical, device, queueFamily, geometryExtent.width ? geometryExtent : extent, displayExtent,
+                         backend, ngx, fsrQuality, rrPreset, geometryExtent.width ? extent : VkExtent2D{});
         rrPresetCreated = rrPreset;
         upscaler = std::move(next);
         break;
@@ -748,6 +767,7 @@ namespace remix {
       failedBackends |= 1u << uint32_t(backend);
       ++reconstructionFailures;
       extent = displayExtent;
+      geometryExtent = {};
     }
     auto &g = *this;
     const auto pass = displayPass;
