@@ -670,6 +670,23 @@ namespace remix {
         complete = false;
       }
     }
+    // The bones past the highest one the mesh names cannot move it; kept, a
+    // host that sends a whole palette (Half-Life 2 RTX: every world matrix the
+    // engine set, for its mods' replacements) changed them every frame as
+    // other models drew, and each skinned draw was skinned and its geometry
+    // rebuilt again every frame. (A surface adopted without a known limit
+    // keeps them all.)
+    auto bones = d.bones;
+    if (bones) {
+      uint32_t limit = 0;
+      bool known = true;
+      for (const auto &surface : mesh->surfaces) {
+        limit = std::max(limit, surface->boneLimit);
+        known &= !surface->bonesPerVertex || surface->boneLimit;
+      }
+      if (known && limit && bones->size() > limit)
+        bones = std::make_shared<std::vector<Matrix>>(bones->begin(), bones->begin() + limit);
+    }
     for (uint32_t i = 0; i < count; ++i) {
       for (const auto &surface : mesh->surfaces) {
         Draw draw;
@@ -697,7 +714,7 @@ namespace remix {
           draw.spriteFlags &= REMIXAPI_SPRITE_SOFT_DEPTH_EXT | REMIXAPI_SPRITE_MODULATE_EXT |
                               REMIXAPI_SPRITE_MODULATE_FADE_EXT | REMIXAPI_SPRITE_LIT_EXT;
         draw.model = models[i];
-        draw.bones = d.bones;
+        draw.bones = bones;
         if (d.hasRasterState) {
           draw.depth = d.depthTest;
           draw.depthWriteOverride = true;
@@ -739,11 +756,11 @@ namespace remix {
         if (draw.material && draw.material->streamUse)
           *draw.material->streamUse = std::max<uint8_t>(*draw.material->streamUse, resolved ? 2 : 1);
         if (surface->bonesPerVertex) {
-          if (!d.bones || d.bones->empty()) {
+          if (!bones || bones->empty()) {
             throw invalid;
           }
           for (auto index : surface->bones) {
-            if (index >= d.bones->size()) {
+            if (index >= bones->size()) {
               throw invalid;
             }
           }

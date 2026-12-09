@@ -153,6 +153,7 @@ namespace remix {
         if (surface->bones[n] >= 256 || !std::isfinite(surface->weights[n]) || surface->weights[n] < 0) {
           throw invalid;
         }
+        surface->boneLimit = std::max(surface->boneLimit, surface->bones[n] + 1);
       }
     }
     return surface;
