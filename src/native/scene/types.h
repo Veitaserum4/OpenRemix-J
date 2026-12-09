@@ -406,6 +406,7 @@ namespace remix {
       std::vector<float> weights;
       std::vector<uint32_t> bones;
       uint32_t bonesPerVertex = 0;
+      uint32_t boneLimit = 0; // highest bone index in bones + 1
       remixapi_MaterialHandle material = nullptr;
       std::array<float, 3> center = {};
     };
