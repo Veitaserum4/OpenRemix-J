@@ -49,7 +49,9 @@ jobs:
         shell: bash
         run: |
           mkdir -p _work/physxgpu/dist
-          find _work/physxgpu/out -name 'PhysXGpu_64.dll' -exec cp {} _work/physxgpu/dist/ \;
+          # Single-config Ninja names it PhysXGpu.dll (no _64 postfix); the runtime loads PhysXGpu_64.dll.
+          dll=$(find _work/physxgpu/out -name 'PhysXGpu*.dll' | head -n 1)
+          test -n "$dll" && cp "$dll" _work/physxgpu/dist/PhysXGpu_64.dll
           cp third_party/physx/PhysX/LICENSE.md _work/physxgpu/dist/PhysX.md
           ls -la _work/physxgpu/dist
           test -f _work/physxgpu/dist/PhysXGpu_64.dll
