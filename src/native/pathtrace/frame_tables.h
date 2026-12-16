@@ -1284,6 +1284,8 @@ namespace remix::trace {
                          // Bit 26: a ray portal over an opaque surface (its MaterialInfo
                          // chains the portal extension): what it shows takes its albedo.
                          uint32_t(material.rayPortal != 0 && material.rayPortalOverOpaque) << 26 |
+                         // Bit 31: but for the camera (remixapi_MaterialInfoPortalViewEXT).
+                         uint32_t(material.rayPortalUntinted) << 31 |
                          // Bit 29: what it shows takes view effects (gradient[1..3]).
                          uint32_t(material.viewEffects) << 29 |
                          // Bit 30: multiplicative paint with a finish

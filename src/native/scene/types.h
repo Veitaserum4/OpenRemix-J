@@ -374,6 +374,9 @@ namespace remix {
       // open): a draw of a standalone portal of the index, when there is one,
       // gives the portal its frame instead (scene/portals.h).
       bool rayPortalOverOpaque = false;
+      // remixapi_MaterialInfoPortalViewEXT: over an opaque material, what the
+      // portal shows the camera does not take the albedo.
+      bool rayPortalUntinted = false;
       // remixapi_MaterialInfoViewEffectsEXT (viewEffects: given).
       struct ViewEffects {
         float tint[3] = {1, 1, 1};

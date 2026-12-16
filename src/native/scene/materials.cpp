@@ -95,6 +95,9 @@ namespace remix {
     if (portal && portal->rayPortalIndex < scene::rayPortalSlots) {
       material->rayPortal = uint8_t(portal->rayPortalIndex + 1);
       material->rayPortalOverOpaque = opaque != nullptr;
+      if (const auto *view = static_cast<const remixapi_MaterialInfoPortalViewEXT *>(
+              extension(info.pNext, REMIXAPI_STRUCT_TYPE_MATERIAL_PORTAL_VIEW_EXT)))
+        material->rayPortalUntinted = opaque && view->untinted;
     }
     remixapi_Path texture = info.albedoTexture;
     if (opaque) {
@@ -636,6 +639,7 @@ namespace remix {
              a.drawAlpha == b.drawAlpha && a.blendOverride == b.blendOverride && a.blendSrc == b.blendSrc &&
              a.blendDst == b.blendDst && a.translucent == b.translucent && a.transmission == b.transmission &&
              a.caustics == b.caustics && a.paintFinish == b.paintFinish && a.screenCamera == b.screenCamera && a.rayPortal == b.rayPortal &&
+             a.rayPortalUntinted == b.rayPortalUntinted &&
              a.filter == b.filter && a.wrapU == b.wrapU && a.wrapV == b.wrapV && a.rows == b.rows &&
              a.columns == b.columns && a.fps == b.fps;
     };

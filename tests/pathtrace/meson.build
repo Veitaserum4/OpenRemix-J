@@ -86,6 +86,10 @@ if get_option('gpu_tests')
     include_directories : test_includes, dependencies : [sdl3_dep, filesystem_dep] + [runtime_test_dep])
   test('Raster primary close cutout depth ordering', layered_depth_test,
     args : [meson.current_build_dir() / 'layered-depth'], timeout : 180, is_parallel : false)
+  portal_view_test = executable('remix-portal-view-test', 'portal_view.cpp',
+    include_directories : test_includes, dependencies : [sdl3_dep, filesystem_dep] + [runtime_test_dep])
+  test('What a ray portal over an opaque surface shows, tinted and not', portal_view_test,
+    args : [meson.current_build_dir() / 'portal-view'], timeout : 300, is_parallel : false)
   guide_cells_test = executable('remix-guide-cells-test', 'guide_cells.cpp',
     include_directories : test_includes, dependencies : [sdl3_dep, filesystem_dep] + [runtime_test_dep])
   test('Colored guide cells and linear lighting energy', guide_cells_test,

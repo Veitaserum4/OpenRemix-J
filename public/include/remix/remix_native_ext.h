@@ -411,6 +411,23 @@ typedef struct remixapi_MaterialInfoViewEffectsEXT {
   float chromaticAberration;
 } remixapi_MaterialInfoViewEffectsEXT;
 
+// Optional MaterialInfo pNext (after its Opaque struct) on a ray portal over an
+// opaque surface (remixapi_MaterialInfoPortalEXT), whose albedo otherwise
+// multiplies what it shows. With `untinted` nonzero the camera sees the view
+// as it is there: for a host that draws the surface's own texture over the
+// frame itself (a screen's shader replayed as a host pass), which would
+// otherwise show twice. Every other ray still meets the surface with its
+// albedo, which bounces light and shows in reflections as before, and
+// remixapi_MaterialInfoViewEffectsEXT still applies. On a material that opens
+// no portal over an opaque surface it does nothing; a runtime without it
+// multiplies the view by the albedo.
+#define REMIXAPI_STRUCT_TYPE_MATERIAL_PORTAL_VIEW_EXT ((remixapi_StructType)0x7fff1080)
+typedef struct remixapi_MaterialInfoPortalViewEXT {
+  remixapi_StructType sType;
+  const void *pNext;
+  remixapi_Bool untinted;
+} remixapi_MaterialInfoPortalViewEXT;
+
 // Optional TextureInfo pNext. With `generate` set and a single supplied level
 // (mipLevels = 1), the runtime completes the texture with a box-filtered mip
 // chain (sRGB colors averaged in linear space). For hosts that capture only a

@@ -3912,8 +3912,9 @@ uvec4 replaceScreen(ivec2 pixel,vec3 origin,vec3 direction,float kind) {
   uint code=(s.state.w>>12)&7u,slot=0xffu,portals=0u,chain=0u;
   vec3 eye=origin,seen=direction;
   // A portal over an opaque surface: its albedo (the raster's, the surface
-  // that marked this pixel) tints what it shows.
-  vec3 tint=(s.state.w&(1u<<26))!=0u?imageLoad(primaryAlbedo,pixel).rgb:vec3(1);
+  // that marked this pixel) tints what it shows, but where the host draws that
+  // over the frame itself (bit 31, remixapi_MaterialInfoPortalViewEXT).
+  vec3 tint=(s.state.w&(1u<<26))!=0u&&(s.state.w&(1u<<31))==0u?imageLoad(primaryAlbedo,pixel).rgb:vec3(1);
   // remixapi_MaterialInfoViewEffectsEXT (state.w bit 29, gradient.yzw): its
   // tint joins the record's; the rest the final composite applies.
   vec4 effects=vec4(0);
