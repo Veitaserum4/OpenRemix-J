@@ -16,6 +16,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 #if !defined(REMIX_METAL)
@@ -37,6 +38,12 @@ namespace remix {
     // `depth` above 1: a volume, sampled only.
     remixapi_ErrorCode updateTarget(remixapi_HostTargetHandleEXT target, uint32_t width, uint32_t height,
                                     uint32_t format, const void *pixels, uint64_t bytes, uint32_t depth = 1);
+    // Present, once the render thread is idle: what the host submitted and
+    // uploaded since the last one belongs to the frame this one hands over.
+    // Until then the previous frame may still be recording: given the newer
+    // list, it drew that frame's passes over its own image (depth-tested
+    // geometry slid against the scene whenever the camera moved).
+    void beginFrame();
     bool pending() const;
     // The user's setting (rtx.native.hostPasses), from the frame's settings:
     // off, submissions keep only their REMIXAPI_HOST_PASS_ALWAYS_EXT passes
@@ -208,14 +215,24 @@ namespace remix {
     uint64_t m_nextShader = 1;
     std::map<remixapi_HostShaderHandleEXT, std::shared_ptr<Shader>>
         m_shaders; // a shader outlives its handle while a frame uses it
+    struct Submission {
+      std::vector<Pass> passes;
+      uint32_t always = 0, dropped = 0;
+    };
+    static void keepTargetPasses(std::vector<Pass> &old, std::vector<Pass> &passes);
+    static void setUpload(std::vector<Upload> &uploads, Upload &&upload);
+    // The next frame's, until its Present (beginFrame).
+    std::optional<Submission> m_submitted;
+    std::vector<Upload> m_submittedUploads;
+    // The frame's being rendered.
     std::vector<Pass> m_pending;
     // m_pending was replayed at least once (record). False: the next
-    // submission keeps its passes into host targets (REMIXAPI_HOST_PASS_KEPT_EXT).
+    // frame's list keeps its passes into host targets (REMIXAPI_HOST_PASS_KEPT_EXT).
     bool m_pendingRecorded = true;
     std::vector<Upload> m_uploads;
     uint64_t m_frame = 0;
     std::atomic<bool> m_enabled{false}, m_asked{false}, m_edgeSmoothing{true};
-    mutable std::mutex m_mutex; // m_pending, m_uploads, m_shaders, m_stats (API thread vs render thread)
+    mutable std::mutex m_mutex; // the lists, uploads, m_shaders and m_stats (API thread vs render thread)
     remixapi_HostPassStatisticsEXT m_stats{.structSize = sizeof(remixapi_HostPassStatisticsEXT)};
   };
 } // namespace remix

@@ -188,6 +188,7 @@ fragment float4 copyFragment(Out in [[stage_in]], texture2d<float> image [[textu
     std::lock_guard lock(m_mutex);
     m_shaders.clear();
     m_pending.clear();
+    m_submitted.reset();
   }
 
   bool HostPasses::ready() const { return m_metal != nullptr; }
@@ -338,6 +339,7 @@ fragment float4 copyFragment(Out in [[stage_in]], texture2d<float> image [[textu
       std::lock_guard lock(m_mutex);
       passes = std::move(m_pending);
       m_pending.clear();
+      m_pendingRecorded = true;
       uploads = std::move(m_uploads);
       m_uploads.clear();
       m_stats.passes = uint32_t(passes.size());

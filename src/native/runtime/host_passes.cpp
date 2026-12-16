@@ -109,6 +109,7 @@ namespace remix {
     std::lock_guard lock(m_mutex);
     m_shaders.clear();
     m_pending.clear();
+    m_submitted.reset();
     m_device = VK_NULL_HANDLE;
   }
 
@@ -172,7 +173,10 @@ namespace remix {
     // Off: only the passes replayed regardless stay (with the uploads, which
     // they may sample).
     std::lock_guard lock(m_mutex);
-    std::erase_if(m_pending, [](const Pass &pass) { return !pass.always; });
+    const auto unflagged = [](const Pass &pass) { return !pass.always; };
+    std::erase_if(m_pending, unflagged);
+    if (m_submitted)
+      std::erase_if(m_submitted->passes, unflagged);
   }
 
   remixapi_ErrorCode HostPasses::submit(const remixapi_HostPassListEXT &list) {
@@ -197,12 +201,7 @@ namespace remix {
       always += (flags[i] & REMIXAPI_HOST_PASS_ALWAYS_EXT) != 0;
     if (!enabled && !always) {
       std::lock_guard lock(m_mutex);
-      m_pending.clear();
-      m_stats.passes = m_stats.draws = m_stats.copies = m_stats.clears = m_stats.skipped = 0;
-      m_stats.skippedCopySource = m_stats.skippedShaders = m_stats.skippedPipeline = m_stats.skippedDescriptors = 0;
-      m_stats.skippedBuffer = m_stats.skippedSampler = m_stats.skippedTarget = m_stats.skippedViewDepth = 0;
-      m_stats.always = 0;
-      m_stats.dropped = list.passCount;
+      m_submitted = Submission{{}, 0, list.passCount};
       return REMIXAPI_ERROR_CODE_SUCCESS; // the setting is off: dropped
     }
     std::vector<Pass> passes;
@@ -285,31 +284,58 @@ namespace remix {
       }
       passes.push_back(std::move(pass));
     }
-    // REMIXAPI_HOST_PASS_KEPT_EXT: what the list before this one wrote into
-    // host targets, had no frame replayed it (it holds what the one before it
-    // kept in turn). Up to a count: a host that submits for long without a
-    // frame (loading) keeps its earliest passes, a target's first contents.
-    if (!m_pendingRecorded) {
-      constexpr size_t kKept = 4096;
-      std::vector<Pass> kept;
-      for (auto &old : m_pending)
-        if (old.info.target && old.info.target != REMIXAPI_HOST_TARGET_FRAME_DEPTH_EXT && kept.size() < kKept)
-          kept.push_back(std::move(old));
-      if (!kept.empty()) {
-        kept.insert(kept.end(), std::make_move_iterator(passes.begin()), std::make_move_iterator(passes.end()));
-        passes = std::move(kept);
+    if (m_submitted)
+      keepTargetPasses(m_submitted->passes, passes);
+    m_submitted = Submission{std::move(passes), always, dropped};
+    return REMIXAPI_ERROR_CODE_SUCCESS;
+  }
+
+  // REMIXAPI_HOST_PASS_KEPT_EXT: what a list no frame replayed wrote into host
+  // targets goes before the list that replaces it (it holds what the one
+  // before it kept in turn). Up to a count: a host that submits for long
+  // without a frame (loading) keeps its earliest passes, a target's first
+  // contents.
+  void HostPasses::keepTargetPasses(std::vector<Pass> &old, std::vector<Pass> &passes) {
+    constexpr size_t kKept = 4096;
+    std::vector<Pass> kept;
+    for (auto &pass : old)
+      if (pass.info.target && pass.info.target != REMIXAPI_HOST_TARGET_FRAME_DEPTH_EXT && kept.size() < kKept)
+        kept.push_back(std::move(pass));
+    if (kept.empty())
+      return;
+    kept.insert(kept.end(), std::make_move_iterator(passes.begin()), std::make_move_iterator(passes.end()));
+    passes = std::move(kept);
+  }
+
+  void HostPasses::setUpload(std::vector<Upload> &uploads, Upload &&upload) {
+    for (auto &existing : uploads) // the latest contents count
+      if (existing.target == upload.target) {
+        existing = std::move(upload);
+        return;
       }
-    }
-    m_pending = std::move(passes);
+    uploads.push_back(std::move(upload));
+  }
+
+  void HostPasses::beginFrame() {
+    std::lock_guard lock(m_mutex);
+    for (auto &upload : m_submittedUploads)
+      setUpload(m_uploads, std::move(upload));
+    m_submittedUploads.clear();
+    // Nothing submitted since the last frame: its list stays (record).
+    if (!m_submitted)
+      return;
+    if (!m_pendingRecorded)
+      keepTargetPasses(m_pending, m_submitted->passes);
+    m_pending = std::move(m_submitted->passes);
     m_pendingRecorded = false;
     // The frame's counts: what record() runs of this submission (nothing, when
     // it is empty or the frame skips the passes).
     m_stats.passes = m_stats.draws = m_stats.copies = m_stats.clears = m_stats.skipped = 0;
     m_stats.skippedCopySource = m_stats.skippedShaders = m_stats.skippedPipeline = m_stats.skippedDescriptors = 0;
     m_stats.skippedBuffer = m_stats.skippedSampler = m_stats.skippedTarget = m_stats.skippedViewDepth = 0;
-    m_stats.always = always;
-    m_stats.dropped = dropped;
-    return REMIXAPI_ERROR_CODE_SUCCESS;
+    m_stats.always = m_submitted->always;
+    m_stats.dropped = m_submitted->dropped;
+    m_submitted.reset();
   }
 
   remixapi_ErrorCode HostPasses::updateTarget(remixapi_HostTargetHandleEXT target, uint32_t width, uint32_t height,
@@ -326,12 +352,7 @@ namespace remix {
     Upload upload{target, format, width, height, depth, {}};
     upload.pixels.assign(static_cast<const uint8_t *>(pixels), static_cast<const uint8_t *>(pixels) + bytes);
     std::lock_guard lock(m_mutex);
-    for (auto &existing : m_uploads) // the latest contents count
-      if (existing.target == target) {
-        existing = std::move(upload);
-        return REMIXAPI_ERROR_CODE_SUCCESS;
-      }
-    m_uploads.push_back(std::move(upload));
+    setUpload(m_submittedUploads, std::move(upload));
     return REMIXAPI_ERROR_CODE_SUCCESS;
   }
 
@@ -981,10 +1002,9 @@ namespace remix {
     std::vector<Upload> uploads;
     {
       std::lock_guard lock(m_mutex);
-      // The host's latest list, kept for the frames that come before its next
-      // one (presentation runs on its own thread: a frame recorded between two
-      // submissions drew none of the passes, and the effect flickered). The
-      // host submits every frame, an empty list when it has no passes.
+      // The frame's list (beginFrame), kept for the frames the host presents
+      // without submitting one. The host submits every frame, an empty list
+      // when it has no passes.
       passes = m_pending;
       m_pendingRecorded = true;
       uploads = std::move(m_uploads);

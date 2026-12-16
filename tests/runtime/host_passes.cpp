@@ -192,6 +192,8 @@ int main(int argc, char **argv) {
       extension(library, "remixapi_SetConfigDefaultEXT"));
   require(setDefault, "SetConfigDefaultEXT is not exported");
   ok(setDefault("rtx.native.hdr", "0"));
+  // The statistics read after a Present are its frame's (an earlier run may have saved otherwise).
+  ok(api.SetConfigVariable("rtx.native.asyncPresent", "0"));
   if (const auto status = api.SetConfigVariable("rtx.native.backend", "raster");
       status != REMIXAPI_ERROR_CODE_FEATURE_UNAVAILABLE)
     ok(status);
@@ -459,6 +461,43 @@ int main(int argc, char **argv) {
   ok(api.Present(nullptr));
   ok(statistics(&stats));
   require(stats.passes == 0 && stats.draws == 0, "Empty submission");
+  // A list belongs to the Present after it, though the frame before may still
+  // be rendering on its own thread (rtx.native.asyncPresent): submitted right
+  // after a Present, it is never what that frame replays.
+  {
+    remixapi_HostPassEXT clears[2] = {passes[0], passes[0]};
+    clears[1].target = 8;
+    remixapi_HostPassListEXT one = {}, two = {};
+    one.sType = two.sType = REMIXAPI_STRUCT_TYPE_HOST_PASS_LIST_EXT;
+    one.passes = two.passes = clears;
+    one.passCount = 1;
+    two.passCount = 2;
+    for (const char *async : {"0", "1"}) {
+      ok(api.SetConfigVariable("rtx.native.asyncPresent", async));
+      list.passCount = 0;
+      ok(submit(&list));
+      ok(api.Present(nullptr));
+      ok(submit(&one));
+      for (int frame = 0; frame < 20; ++frame) {
+        for (const auto *own : {&one, &two}) {
+          ok(api.Present(nullptr)); // of `own`, already submitted
+          ok(submit(own == &one ? &two : &one));
+          // The frame ends on its thread: its counts, not the next list's.
+          const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+          do {
+            ok(statistics(&stats));
+            require(std::chrono::steady_clock::now() < until, "The frame replayed the next frame's list");
+          } while (stats.clears != own->passCount);
+          require(stats.passes == own->passCount, "The frame replayed its own list");
+        }
+      }
+    }
+  }
+  ok(api.SetConfigVariable("rtx.native.asyncPresent", "0"));
+  ok(api.Present(nullptr)); // the list left
+  list.passCount = 0;
+  ok(submit(&list));
+  ok(api.Present(nullptr));
   ok(destroyShader(fragment));
   require(destroyShader(fragment) == REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS, "Double destroy");
   list.passCount = 4;

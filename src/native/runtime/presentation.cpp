@@ -445,12 +445,14 @@ namespace remix {
       if (latencyWanted() != latencyActive())
         applyLatencyMode();
       m_latencyRenderFrame = m_latencyFrame;
+      m_hostPasses.beginFrame();
       return presentFrame(info);
     }
     // At most one frame in flight on the CPU side: the render thread finishes
     // the previous one before this Present touches anything it owns.
     const auto start = std::chrono::steady_clock::now();
     const double waited = waitRenderThread();
+    m_hostPasses.beginFrame();
     m_waitedFrame = {m_asyncRender.renderMilliseconds,
                      m_framePerformance.presentMilliseconds,
                      m_framePerformance.recordMilliseconds,

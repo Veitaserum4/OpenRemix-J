@@ -224,6 +224,7 @@ namespace remix {
     const double waited = waitRenderThread();
     if (m_failed)
       return REMIXAPI_ERROR_CODE_GENERAL_FAILURE;
+    m_hostPasses.beginFrame();
     // "rtx.native.asyncPresent" (runtime/presentation.cpp presentUnpaced).
     const bool async = m_profiles.current().asyncPresent;
     if (async != m_asyncActive)
