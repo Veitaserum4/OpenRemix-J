@@ -82,6 +82,10 @@ if get_option('gpu_tests')
     test('NRD moving camera guide agreement', nrd_motion_test,
       args : [meson.current_build_dir() / 'nrd-motion'], timeout : 300, is_parallel : false)
   endif
+  portal_sheet_depth_test = executable('remix-portal-sheet-depth-test', 'portal_sheet_depth.cpp',
+    include_directories : test_includes, dependencies : [sdl3_dep, filesystem_dep] + [runtime_test_dep])
+  test('Host pass depth where a ray portal shows a blended sheet', portal_sheet_depth_test,
+    args : [meson.current_build_dir() / 'portal-sheet-depth'], timeout : 300, is_parallel : false)
   layered_depth_test = executable('remix-layered-depth-test', 'layered_depth.cpp',
     include_directories : test_includes, dependencies : [sdl3_dep, filesystem_dep] + [runtime_test_dep])
   test('Raster primary close cutout depth ordering', layered_depth_test,

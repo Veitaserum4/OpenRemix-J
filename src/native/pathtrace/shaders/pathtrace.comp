@@ -5858,8 +5858,15 @@ void main() {
   // the guide's (what a ray portal or a mirror shows); the guides and the raster
   // depth are the front sheet's otherwise, so the centre ray is followed past
   // the sheets to the surface behind them.
-  imageStore(sheetTransmittance,pixel,vec4(signedCount<0?vec3(0):guideTint,1));
+  // Sheets seen through a ray portal the camera meets first lie past it, not in
+  // front: the portal's surface is whole, and its depth, which the raster's and
+  // the centre ray are of, gives way to the farther one of what it shows (the
+  // guide's, behind those sheets). A host's draw over the portal's surface
+  // would be tested against that surface itself otherwise.
+  const bool sheetsPastPortal=sheetCount!=0&&portalView(loadScreen(pixel));
+  imageStore(sheetTransmittance,pixel,vec4(sheetsPastPortal?vec3(1):signedCount<0?vec3(0):guideTint,1));
   float opaqueZ=imageLoad(guideDepth,pixel).x;
+  const float shownZ=opaqueZ;
   // The raster depth is that surface's (blended draws write none: compositionDepth).
   if(sheetCount!=0&&frame.target.w!=0&&depth<1) {
     vec4 behind=frame.inverseCamera*vec4((vec2(pixel)+vec2(0.5))/vec2(frame.target.xy)*2-1,depth,1);
@@ -5883,6 +5890,7 @@ void main() {
       behindOrigin=offsetRay(hit.p,-hit.ng);
     }
   }
+  if(sheetsPastPortal)opaqueZ=max(opaqueZ,shownZ);
   imageStore(opaqueDepth,pixel,vec4(opaqueZ));
 #endif
   float count=float(frame.config.w);
